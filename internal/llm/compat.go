@@ -70,7 +70,11 @@ func ApplyChatCompletionParams(payload map[string]any, baseURL, model string, ma
 		payload["max_completion_tokens"] = maxTokens
 	} else {
 		payload["max_tokens"] = maxTokens
-		payload["temperature"] = 0
+		// Current Claude models (Haiku/Sonnet/Opus 5.5) reject any non-default
+		// sampling parameter with a 400, so leave temperature unset for them.
+		if !strings.HasPrefix(normalizeModelName(model), "claude-") {
+			payload["temperature"] = 0
+		}
 	}
 	if wantJSONObject && SupportsJSONObjectFormat(baseURL, model) {
 		payload["response_format"] = map[string]string{"type": "json_object"}

@@ -139,6 +139,17 @@ func (a *Activities) ReasonOneTurn(ctx context.Context, in ReasonOneTurnInput) (
 		return agent.TurnResponse{}, nonRetryable(fmt.Errorf("unknown agent persona %q", in.AgentName), "UnknownAgent")
 	}
 
+	// Enforce the daily token budget BEFORE spending tokens: the policy gate only
+	// sees tool calls, so without this check LLM turns kept running past the cap.
+	if over, used, budget := a.overTokenBudget(ctx, in.TenantID); over {
+		return agent.TurnResponse{
+			Content: fmt.Sprintf("Mission stopped before calling the LLM: daily token budget reached (%d/%d tokens). "+
+				"Raise autonomy.daily_token_budget for this tenant or wait for the daily reset.", used, budget),
+			Model:  "budget-guard",
+			Source: "budget-guard",
+		}, nil
+	}
+
 	reasoner := a.Reasoner
 	if reasoner == nil {
 		reasoner = agent.OfflineReasoner{}
@@ -147,7 +158,7 @@ func (a *Activities) ReasonOneTurn(ctx context.Context, in ReasonOneTurnInput) (
 	req := agent.TurnRequest{
 		AgentName:     in.AgentName,
 		Goal:          in.Goal,
-		SystemPrompt:  spec.SystemPrompt,
+		SystemPrompt:  spec.SystemPrompt + tools.ToolBudgetPrinciple,
 		ContextPrompt: in.ContextPrompt,
 		Messages:      in.Messages,
 		ToolDefs:      tools.ToolDefinitionsForAgent(in.AgentName),
@@ -357,4 +368,22 @@ func (a *Activities) CompactAgentMemory(ctx context.Context, in CompactMemoryInp
 		summary = summary[len(summary)-3000:]
 	}
 	return summary, nil
+}
+
+// overTokenBudget reports whether the tenant has already used its daily LLM
+// token budget. Lookup failures (e.g. no usage row yet today) never block.
+func (a *Activities) overTokenBudget(ctx context.Context, tenantID string) (bool, int, int) {
+	if a.Store == nil || tenantID == "" {
+		return false, 0, 0
+	}
+	t, err := a.Store.GetTenant(ctx, tenantID)
+	if err != nil {
+		return false, 0, 0
+	}
+	budget := t.Policy.EffectiveAutonomy().DailyTokenBudget
+	u, err := a.Store.GetDailyUsage(ctx, tenantID)
+	if err != nil || budget <= 0 {
+		return false, 0, budget
+	}
+	return u.TokensUsed >= budget, u.TokensUsed, budget
 }

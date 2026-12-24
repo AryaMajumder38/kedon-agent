@@ -310,7 +310,7 @@ func runAutonomousMission(
 		finalStatus                     = "COMPLETED"
 	)
 
-	const maxToolsPerTurn = 4
+	const maxToolsPerTurn = tools.MaxToolCallsPerTurn
 
 	for turn := 1; turn <= maxTurns; turn++ {
 		if ctx.Err() != nil {

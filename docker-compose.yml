@@ -39,10 +39,16 @@ services:
     environment:
       DATABASE_URL: postgres://sutr:sutr@postgres:5432/sutr?sslmode=disable
       TEMPORAL_ADDRESS: temporal:7233
-      HTTP_ADDR: ":8080"
+      HTTP_ADDR: ":8080" # all interfaces inside the container; published on host loopback only
+      SUTR_CONTAINER: "1"
+      # Empty values fall back to per-provider defaults in internal/config
+      # (ANTHROPIC_API_KEY -> claude-haiku-5-5 on the native Messages API).
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       SUTR_LLM_API_KEY: ${SUTR_LLM_API_KEY:-}
-      SUTR_LLM_BASE_URL: ${SUTR_LLM_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
-      SUTR_LLM_MODEL: ${SUTR_LLM_MODEL:-gemini-2.5-flash}
+      SUTR_LLM_BASE_URL: ${SUTR_LLM_BASE_URL:-}
+      SUTR_LLM_MODEL: ${SUTR_LLM_MODEL:-}
+      SUTR_LLM_PROVIDER: ${SUTR_LLM_PROVIDER:-}
+      SUTR_LLM_EFFORT: ${SUTR_LLM_EFFORT:-}
       SUTR_ENCRYPTION_KEY: ${SUTR_ENCRYPTION_KEY:-}
       SUTR_API_KEY: ${SUTR_API_KEY:-}
       SUTR_AUTH_TOKENS: ${SUTR_AUTH_TOKENS:-}
@@ -65,11 +71,17 @@ services:
       DATABASE_URL: postgres://sutr:sutr@postgres:5432/sutr?sslmode=disable
       TEMPORAL_ADDRESS: temporal:7233
       SUTR_CHAOS_CRASH_AFTER_TRANSFER: ${SUTR_CHAOS_CRASH_AFTER_TRANSFER:-false}
+      # Empty values fall back to per-provider defaults in internal/config
+      # (ANTHROPIC_API_KEY -> claude-haiku-5-5 on the native Messages API).
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       SUTR_LLM_API_KEY: ${SUTR_LLM_API_KEY:-}
-      SUTR_LLM_BASE_URL: ${SUTR_LLM_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
-      SUTR_LLM_MODEL: ${SUTR_LLM_MODEL:-gemini-2.5-flash}
+      SUTR_LLM_BASE_URL: ${SUTR_LLM_BASE_URL:-}
+      SUTR_LLM_MODEL: ${SUTR_LLM_MODEL:-}
+      SUTR_LLM_PROVIDER: ${SUTR_LLM_PROVIDER:-}
+      SUTR_LLM_EFFORT: ${SUTR_LLM_EFFORT:-}
       SUTR_ENCRYPTION_KEY: ${SUTR_ENCRYPTION_KEY:-}
       SUTR_BOOTSTRAP_SCHEDULES: ${SUTR_BOOTSTRAP_SCHEDULES:-true}
+      SUTR_DEMO_SCHEDULES: ${SUTR_DEMO_SCHEDULES:-}
       TEMPORAL_LLM_TASK_QUEUE: ${TEMPORAL_LLM_TASK_QUEUE:-sutr-llm}
       LLM_ACTIVITIES_PER_SECOND: ${LLM_ACTIVITIES_PER_SECOND:-10}
     restart: unless-stopped

@@ -9,6 +9,7 @@ package main
 
 import (
 	"context"
+	"github.com/anthropics/anthropic-sdk-go/v2"
 	"log"
 	"log/slog"
 	"net/http"
@@ -73,8 +74,20 @@ func main() {
 				IdleConnTimeout:     90 * time.Second,
 			},
 		}
+		var primary llm.Extractor = &llm.OpenAICompatible{BaseURL: cfg.LLMBaseURL, APIKey: cfg.LLMAPIKey, Model: cfg.LLMModel, HTTP: httpClient}
+		var claude *anthropic.Client
+		if cfg.LLMProvider == "anthropic" {
+			c := llm.NewAnthropicClient(cfg.LLMAPIKey, httpClient)
+			claude = &c
+			// Extraction is short, structured work: low effort is cheapest and fastest.
+			extractEffort := llm.ParseEffort(cfg.LLMEffort)
+			if extractEffort == "" {
+				extractEffort = anthropic.OutputConfigEffortLow
+			}
+			primary = &llm.AnthropicExtractor{Client: claude, Model: cfg.LLMModel, Effort: extractEffort}
+		}
 		extractor = llm.Chain{
-			Primary:            &llm.OpenAICompatible{BaseURL: cfg.LLMBaseURL, APIKey: cfg.LLMAPIKey, Model: cfg.LLMModel, HTTP: httpClient},
+			Primary:            primary,
 			Fallback:           llm.RuleExtractor{},
 			PropagateTransient: true, // let Temporal retry transient 429/5xx before final-attempt fallback
 		}
@@ -97,7 +110,12 @@ func main() {
 			Model:   cfg.LLMModel,
 			HTTP:    httpClient,
 		}
-		slog.Info("Autonomous LLM agents + bounded loops enabled", "model", cfg.LLMModel, "llm_queue", cfg.TaskQueueLLM)
+		if claude != nil {
+			claudeReasoner := &agent.AnthropicTurnReasoner{Client: claude, Model: cfg.LLMModel, Effort: llm.ParseEffort(cfg.LLMEffort)}
+			turnReasoner = claudeReasoner
+			agentRunner.Reasoner = claudeReasoner
+		}
+		slog.Info("Autonomous LLM agents + bounded loops enabled", "provider", cfg.LLMProvider, "model", cfg.LLMModel, "llm_queue", cfg.TaskQueueLLM)
 	} else {
 		slog.Info("LLM offline mode: Hinglish rules + offline multi-turn agent reasoner (set SUTR_LLM_API_KEY for live probabilistic LLM agents)")
 	}
@@ -148,7 +166,11 @@ func main() {
 	if cfg.BootstrapSchedules {
 		if tenants, err := store.ListTenants(context.Background()); err == nil {
 			for _, t := range tenants {
-				demoMode := t.Policy.DaySeconds > 0 && t.Policy.DaySeconds < 3600
+				demoTenant := t.Policy.DaySeconds > 0 && t.Policy.DaySeconds < 3600
+				demoMode := demoTenant && cfg.DemoSchedules
+				if demoTenant && !demoMode {
+					slog.Info("demo tenant: proactive loops use daily cron (live LLM key set; SUTR_DEMO_SCHEDULES=true for 45-90s demo intervals)", "tenant", t.ID)
+				}
 				if err := schedule.EnsureFactoryAutonomousLoops(context.Background(), c, cfg.TaskQueue, t.ID, demoMode); err != nil {
 					slog.Warn("schedule bootstrap failed", "tenant", t.ID, "err", err)
 				}

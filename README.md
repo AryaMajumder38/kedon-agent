@@ -161,11 +161,25 @@ Then open:
 By default, the inbox runs an offline Hinglish rule extractor (`internal/llm/extractor.go`) so the demo runs with zero API keys. Optional production toggles:
 
 ```bash
-# Hosted OpenAI-compatible LLM (Gemini, OpenAI GPT-4.1/GPT-5/o3, Anthropic Claude, DeepSeek, OpenRouter, Groq)
-# Automatically adapts max_completion_tokens for GPT-5+/o1/o3/o4 and omits response_format for Claude.
+# Anthropic Claude (native Messages API via the official Go SDK, structured outputs for extraction).
+# Setting ANTHROPIC_API_KEY (or CLAUDE_API_KEY) is enough: it defaults to claude-haiku-5-5.
+export ANTHROPIC_API_KEY="your-key"
+export SUTR_LLM_MODEL="claude-haiku-5-5"   # optional: or claude-sonnet-5-5 | claude-opus-5-5
+export SUTR_LLM_EFFORT="medium"            # optional: low | medium | high | xhigh | max (extraction defaults to low)
+
+# Any other OpenAI-compatible LLM (Gemini, OpenAI GPT-4.1/GPT-5/o3, DeepSeek, OpenRouter, Groq)
+# Automatically adapts max_completion_tokens for GPT-5+/o1/o3/o4. A claude-* model or an
+# anthropic.com base URL selects the native provider (override with SUTR_LLM_PROVIDER=openai).
 export SUTR_LLM_API_KEY="your-key"
-export SUTR_LLM_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai" # or https://api.openai.com/v1 | https://api.anthropic.com/v1 | https://api.deepseek.com/v1 | https://openrouter.ai/api/v1
-export SUTR_LLM_MODEL="gemini-2.5-flash" # or gpt-5-mini | gpt-4.1-mini | claude-sonnet-4-5 | deepseek-chat
+export SUTR_LLM_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai" # or https://api.openai.com/v1 | https://api.deepseek.com/v1 | https://openrouter.ai/api/v1
+export SUTR_LLM_MODEL="gemini-2.5-flash" # or gpt-5-mini | gpt-4.1-mini | deepseek-chat
+
+# With a live LLM key, demo tenants run their proactive loops on the daily cron.
+# Opt back in to 45-90s demo intervals (spends tokens continuously):
+export SUTR_DEMO_SCHEDULES="true"
+
+# The API binds 127.0.0.1:8080 by default. Binding beyond loopback without auth logs an INSECURE warning.
+export HTTP_ADDR="127.0.0.1:8080"
 
 # Zero-trust encryption & HTTP edge guards
 export SUTR_ENCRYPTION_KEY="your-32-byte-secret"       # Client-side AES-256-GCM Temporal PayloadCodec

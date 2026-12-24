@@ -42,6 +42,10 @@ func IsTransientError(err error) bool {
 	if errors.As(err, &he) {
 		return he.IsRetryable()
 	}
+	var refusal *ErrRefusal
+	if errors.As(err, &refusal) {
+		return false // a refusal is deterministic for this prompt: degrade, don't retry
+	}
 	return !errors.Is(err, context.Canceled)
 }
 

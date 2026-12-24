@@ -98,7 +98,10 @@ Key environment variables (all optional; defaults match `docker-compose.yml`):
 - `SUTR_API_KEY` (legacy fallback single Bearer token)
 - `SUTR_WEBHOOK_SECRET` (enforces `X-Hub-Signature-256` HMAC on `POST /inbox`; required when auth is enabled unless `SUTR_ALLOW_UNSIGNED_WEBHOOKS=true`)
 - `SUTR_CHAOS_CRASH_AFTER_TRANSFER=true` (kills worker with `exit 137` right after first bank transfer, before Postgres records `PAID`)
-- `SUTR_LLM_API_KEY`, `SUTR_LLM_BASE_URL`, `SUTR_LLM_MODEL` (optional hosted LLM)
+- `ANTHROPIC_API_KEY` / `CLAUDE_API_KEY` (optional: native Anthropic Messages API, defaults to `claude-haiku-5-5`), `SUTR_LLM_EFFORT`, `SUTR_LLM_PROVIDER`
+- `SUTR_LLM_API_KEY`, `SUTR_LLM_BASE_URL`, `SUTR_LLM_MODEL` (optional hosted OpenAI-compatible LLM)
+- `SUTR_DEMO_SCHEDULES` (45-90s demo-tenant loops; default on only in offline mode), `HTTP_ADDR` (default `127.0.0.1:8080`)
+- `DATABASE_APP_URL` (optional: `sutr_app` URL for the RLS test; derived from `DATABASE_URL` when unset)
 - `WORKER_MAX_CONCURRENT_ACTIVITIES`, `WORKER_MAX_CONCURRENT_WORKFLOWS`
 
 ---

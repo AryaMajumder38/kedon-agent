@@ -78,6 +78,9 @@ type Runner struct {
 	MaxToolsPerStep int
 	HTTP            *http.Client
 	OnStep          func(ctx context.Context, step int) // e.g. activity.RecordHeartbeat
+	// Reasoner, when set, drives each step through a native provider
+	// (e.g. AnthropicTurnReasoner) instead of the OpenAI-compatible wire.
+	Reasoner TurnReasoner
 }
 
 type chatMsg struct {
@@ -106,8 +109,11 @@ func (r *Runner) Run(ctx context.Context, systemPrompt, userPrompt string, tools
 
 // RunWithUsage executes the bounded loop and also returns cumulative token usage.
 func (r *Runner) RunWithUsage(ctx context.Context, systemPrompt, userPrompt string, tools []Tool) (RunResult, error) {
-	if r == nil || r.APIKey == "" {
+	if r == nil || (r.APIKey == "" && r.Reasoner == nil) {
 		return RunResult{}, errors.New("agent: LLM not configured")
+	}
+	if r.Reasoner != nil {
+		return r.runWithReasoner(ctx, systemPrompt, userPrompt, tools)
 	}
 	maxSteps := r.MaxSteps
 	if maxSteps <= 0 {
@@ -233,6 +239,91 @@ func (r *Runner) RunWithUsage(ctx context.Context, systemPrompt, userPrompt stri
 				ToolCallID: tc.ID,
 				Content:    outStr,
 			})
+		}
+	}
+	return out, ErrMaxStepsExceeded
+}
+
+// runWithReasoner is the provider-neutral bounded loop: each step is one
+// TurnReasoner call, followed by read-only tool execution.
+func (r *Runner) runWithReasoner(ctx context.Context, systemPrompt, userPrompt string, tools []Tool) (RunResult, error) {
+	maxSteps := r.MaxSteps
+	if maxSteps <= 0 {
+		maxSteps = 5
+	}
+	maxToolsPerStep := r.MaxToolsPerStep
+	if maxToolsPerStep <= 0 {
+		maxToolsPerStep = 4
+	}
+	byName := make(map[string]Tool, len(tools))
+	toolDefs := make([]map[string]any, 0, len(tools))
+	for _, t := range tools {
+		byName[t.Name] = t
+		params := t.Parameters
+		if params == nil {
+			params = map[string]any{"type": "object", "properties": map[string]any{}}
+		}
+		toolDefs = append(toolDefs, map[string]any{
+			"type":     "function",
+			"function": map[string]any{"name": t.Name, "description": t.Description, "parameters": params},
+		})
+	}
+
+	msgs := []Message{{Role: "user", Content: userPrompt}}
+	var out RunResult
+	for step := 1; step <= maxSteps; step++ {
+		if r.OnStep != nil {
+			r.OnStep(ctx, step)
+		}
+		req := TurnRequest{
+			SystemPrompt: systemPrompt,
+			Goal:         userPrompt,
+			Messages:     msgs,
+			MaxTokens:    r.MaxTokens,
+			TurnNo:       step,
+		}
+		if step < maxSteps {
+			req.ToolDefs = toolDefs
+		}
+		resp, err := r.Reasoner.ReasonOneTurn(ctx, req)
+		if err != nil {
+			return out, err
+		}
+		out.Usage.PromptTokens += resp.Usage.PromptTokens
+		out.Usage.CompletionTokens += resp.Usage.CompletionTokens
+		out.Usage.TotalTokens += resp.Usage.TotalTokens
+		msgs = append(msgs, Message{Role: "assistant", Content: resp.Content, ToolCalls: resp.ToolCalls})
+		if len(resp.ToolCalls) == 0 {
+			out.Content = resp.Content
+			return out, nil
+		}
+		for i, tc := range resp.ToolCalls {
+			var outStr string
+			rawArgs := tc.RawArgs
+			if rawArgs == "" {
+				b, _ := json.Marshal(tc.Args)
+				rawArgs = string(b)
+			}
+			if i >= maxToolsPerStep {
+				outStr = `{"error":"per-step tool call cap exceeded"}`
+			} else if tool, ok := byName[tc.Name]; !ok {
+				outStr = `{"error":"tool not permitted (read-only allowlist)"}`
+			} else {
+				args := json.RawMessage(rawArgs)
+				if len(bytes.TrimSpace(args)) == 0 {
+					args = json.RawMessage(`{}`)
+				}
+				res, err := tool.Run(ctx, args)
+				if err != nil {
+					b, _ := json.Marshal(map[string]string{"error": err.Error()})
+					outStr = string(b)
+				} else {
+					b, _ := json.Marshal(res)
+					outStr = string(b)
+				}
+			}
+			out.Trace = append(out.Trace, Step{Step: step, Tool: tc.Name, Args: clip(rawArgs, 180), Result: clip(outStr, 300)})
+			msgs = append(msgs, Message{Role: "tool", ToolCallID: tc.ID, ToolName: tc.Name, Content: outStr})
 		}
 	}
 	return out, ErrMaxStepsExceeded

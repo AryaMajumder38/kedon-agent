@@ -30,7 +30,7 @@ make reset && make build
 
 > **Live LLM vs. Offline Mode:**
 > - Everything boots and passes all deterministic + offline-agent checks **with zero API keys**.
-> - If the user provides any OpenAI-compatible key (Gemini, OpenAI `gpt-4.1`/`gpt-5`/`o3`, Anthropic Claude via `https://api.anthropic.com/v1` or OpenRouter, DeepSeek, Groq), pass `SUTR_LLM_API_KEY`, `SUTR_LLM_BASE_URL`, and `SUTR_LLM_MODEL` to both `api` and `worker` (client automatically adapts `max_completion_tokens` for GPT-5+/o-series and JSON extraction for Claude). **Never print, echo, log, or commit any API key.**
+> - If the user provides an Anthropic key, pass `ANTHROPIC_API_KEY` to both `api` and `worker`: Claude runs on the native Messages API and defaults to `claude-haiku-5-5` (override with `SUTR_LLM_MODEL`). For any other OpenAI-compatible key (Gemini, OpenAI `gpt-4.1`/`gpt-5`/`o3`, OpenRouter, DeepSeek, Groq), pass `SUTR_LLM_API_KEY`, `SUTR_LLM_BASE_URL`, and `SUTR_LLM_MODEL` (the client adapts `max_completion_tokens` for GPT-5+/o-series). With a live key, demo-tenant schedules use the daily cron unless `SUTR_DEMO_SCHEDULES=true`. **Never print, echo, log, or commit any API key.**
 
 ### Step 2 — Wait for health & open the UIs for the user
 Wait until both endpoints respond HTTP 200:

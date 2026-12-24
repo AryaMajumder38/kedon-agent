@@ -24,6 +24,7 @@ import (
 	"github.com/AryaMajumder38/sutr-os/internal/config"
 	"github.com/AryaMajumder38/sutr-os/internal/harness"
 	"github.com/AryaMajumder38/sutr-os/internal/ledger"
+	"github.com/AryaMajumder38/sutr-os/internal/llm"
 	"github.com/AryaMajumder38/sutr-os/internal/manager"
 )
 
@@ -67,6 +68,10 @@ func main() {
 				},
 			},
 		}
+		if cfg.LLMProvider == "anthropic" {
+			c := llm.NewAnthropicClient(cfg.LLMAPIKey, runner.HTTP)
+			runner.Reasoner = &agent.AnthropicTurnReasoner{Client: &c, Model: cfg.LLMModel, Effort: llm.ParseEffort(cfg.LLMEffort)}
+		}
 	}
 
 	h := harness.NewEngine(store, runner)
@@ -101,10 +106,14 @@ func main() {
 		slog.Info("sutr api + console",
 			"url", listenURL,
 			"task_queue", cfg.TaskQueue,
-			"api_auth", cfg.RequireAuth || cfg.APIKey != "" || cfg.AuthTokens != "",
+			"api_auth", cfg.AuthEnabled(),
 			"webhook_hmac", cfg.WebhookSecret != "",
 			"payload_encryption", cfg.EncryptionKey != "",
 		)
+		if !cfg.AuthEnabled() && !config.IsLoopbackAddr(cfg.HTTPAddr) && os.Getenv("SUTR_CONTAINER") == "" {
+			slog.Warn("INSECURE: API is reachable beyond localhost with authentication DISABLED; any client on this network can act as the factory owner. "+
+				"Set SUTR_API_KEY or SUTR_AUTH_TOKENS, or bind HTTP_ADDR=127.0.0.1:8080.", "http_addr", cfg.HTTPAddr)
+		}
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

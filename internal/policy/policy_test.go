@@ -221,3 +221,29 @@ func TestDDQ10_PrematureVendorPayoutOnOpenLotDenied(t *testing.T) {
 		t.Fatalf("expected DENY_REPLAN(LOT_NOT_CLOSED) for premature payout on open lot, got %+v", v)
 	}
 }
+
+func TestDailyTokenBudget_BlocksToolsButNotEscalation(t *testing.T) {
+	eng := Engine{}
+	p := domain.DefaultPolicy()
+	p.Autonomy.DailyTokenBudget = 1000
+	base := Request{
+		TenantPolicy:    p,
+		AgentName:       domain.AgentSupervisor,
+		SenderRole:      "owner",
+		TaintLevel:      TaintTrusted,
+		DailyTokensUsed: 1500,
+	}
+
+	read := base
+	read.Tool = ToolMeta{Name: "get_fabric_stock", DefaultTier: Tier0Read, AllowedAgents: []string{domain.AgentSupervisor}, AllowedRoles: []string{"owner"}}
+	if v := eng.Evaluate(read); v.ErrorCode != "DAILY_TOKEN_BUDGET_EXCEEDED" {
+		t.Fatalf("over-budget tool should be blocked, got %+v", v)
+	}
+
+	esc := base
+	esc.Tool = ToolMeta{Name: "escalate_to_owner", DefaultTier: Tier1AutoWrite, AllowedAgents: []string{domain.AgentSupervisor}, AllowedRoles: []string{"owner"}, RequiredFields: []string{"question"}}
+	esc.Args = map[string]any{"question": "Budget exhausted while handling a machine breakdown - how to proceed?"}
+	if v := eng.Evaluate(esc); v.ErrorCode == "DAILY_TOKEN_BUDGET_EXCEEDED" || v.Decision == VerdictBlockFatal {
+		t.Fatalf("escalate_to_owner must stay available over budget, got %+v", v)
+	}
+}
