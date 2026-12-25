@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/AryaMajumder38/sutr-os/internal/changes"
 	"github.com/AryaMajumder38/sutr-os/internal/domain"
 )
 
@@ -109,20 +110,29 @@ func (s *Store) CreateOrder(ctx context.Context, n NewOrder) (Order, error) {
 	if sku == "" {
 		sku = "cambric-ivory"
 	}
+	var (
+		o   Order
+		err error
+	)
 	if n.IdempotencyKey != "" {
-		return scanOrder(s.Pool.QueryRow(ctx, `
+		o, err = scanOrder(s.Pool.QueryRow(ctx, `
 			INSERT INTO orders (id, tenant_id, buyer_name, buyer_phone, item_name, quantity, unit_price_paise, fabric_sku, due_date, workflow_id, idempotency_key)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 			ON CONFLICT (tenant_id, idempotency_key) WHERE idempotency_key IS NOT NULL
 			DO UPDATE SET updated_at = orders.updated_at
 			RETURNING `+orderCols,
 			id, n.TenantID, n.BuyerName, n.BuyerPhone, n.ItemName, n.Quantity, n.UnitPricePaise, sku, n.DueDate, "order:"+id, n.IdempotencyKey))
+	} else {
+		o, err = scanOrder(s.Pool.QueryRow(ctx, `
+			INSERT INTO orders (id, tenant_id, buyer_name, buyer_phone, item_name, quantity, unit_price_paise, fabric_sku, due_date, workflow_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			RETURNING `+orderCols,
+			id, n.TenantID, n.BuyerName, n.BuyerPhone, n.ItemName, n.Quantity, n.UnitPricePaise, sku, n.DueDate, "order:"+id))
 	}
-	return scanOrder(s.Pool.QueryRow(ctx, `
-		INSERT INTO orders (id, tenant_id, buyer_name, buyer_phone, item_name, quantity, unit_price_paise, fabric_sku, due_date, workflow_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-		RETURNING `+orderCols,
-		id, n.TenantID, n.BuyerName, n.BuyerPhone, n.ItemName, n.Quantity, n.UnitPricePaise, sku, n.DueDate, "order:"+id))
+	if err == nil {
+		s.changed(ctx, changes.Change{Tenant: n.TenantID})
+	}
+	return o, err
 }
 
 // GetOrder loads an order scoped to its tenant.
@@ -139,7 +149,7 @@ func (s *Store) GetOrderByCode(ctx context.Context, tenantID, code string) (Orde
 
 // SaveAssessment stores the Order agent's computed go/no-go.
 func (s *Store) SaveAssessment(ctx context.Context, tenantID, orderID string, a domain.Assessment, e Event) error {
-	return s.InTx(ctx, func(tx pgx.Tx) error {
+	err := s.InTx(ctx, func(tx pgx.Tx) error {
 		raw, _ := json.Marshal(a)
 		if _, err := tx.Exec(ctx, `UPDATE orders SET assessment = $3, updated_at = now()
 			WHERE tenant_id = $1 AND id = $2`, tenantID, orderID, raw); err != nil {
@@ -147,15 +157,25 @@ func (s *Store) SaveAssessment(ctx context.Context, tenantID, orderID string, a 
 		}
 		return recordEvent(ctx, tx, e)
 	})
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: tenantID})
+	return nil
 }
 
 // SetOrderStatus moves an order through its lifecycle and records why.
 func (s *Store) SetOrderStatus(ctx context.Context, tenantID, orderID, status, stage string, e Event) error {
-	return s.InTx(ctx, func(tx pgx.Tx) error {
+	err := s.InTx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE orders SET status = $3, current_stage = $4, updated_at = now()
 			WHERE tenant_id = $1 AND id = $2`, tenantID, orderID, status, stage); err != nil {
 			return err
 		}
 		return recordEvent(ctx, tx, e)
 	})
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: tenantID})
+	return nil
 }

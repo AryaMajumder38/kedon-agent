@@ -166,8 +166,10 @@ func (Engine) Evaluate(req Request) Verdict {
 		}
 	}
 
-	// 6. Per-tenant daily token budget cap.
-	if autonomy.DailyTokenBudget > 0 && req.DailyTokensUsed >= autonomy.DailyTokenBudget {
+	// 6. Per-tenant daily token budget cap. escalate_to_owner stays exempt so an
+	// agent that runs out of budget mid-mission can still hand off to a human
+	// instead of silently dropping a live factory disruption.
+	if autonomy.DailyTokenBudget > 0 && req.DailyTokensUsed >= autonomy.DailyTokenBudget && req.Tool.Name != "escalate_to_owner" {
 		return Verdict{
 			Decision:      VerdictBlockFatal,
 			EffectiveTier: Tier3Prohibited,

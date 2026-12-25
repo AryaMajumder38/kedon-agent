@@ -61,6 +61,11 @@ docker compose --profile full up --build -d
 
 # Or full animated demo with black-box Hinglish simulator:
 # docker compose --profile demo up --build
+
+# Optional: add Sider v2.2 so live views are pushed on each commit instead of polled
+# (opt-in profile; api/worker start and work the same without it, see docs/SIDER.md):
+# export SIDER_AUTH_TOKEN="$(openssl rand -hex 32)" SUTR_SIDER_ADDR=sider:4000
+# docker compose --profile full --profile sider up --build -d
 ```
 
 ### Option B — Local Go + Node + Docker Postgres/Temporal (with live chaos crash demo)
@@ -132,6 +137,23 @@ Then open:
           • tenant_id + Policy JSONB on every factory
 ```
 
+**Live views and the optional Sider bus.** The SSE streams (`/live-stream`, `/agent-stream`,
+`/agent-sessions/{id}/stream`), `/live-snapshot` and `/dashboard` read Postgres. Without Sider each
+open stream polls on its own timer (1–1.5 s). With `SUTR_SIDER_ADDR` set, the ledger store publishes
+an id-only change hint (`sutr:changed:<tenant>`) after each commit; each API process keeps one
+shared feed per tenant (and per agent session) that rebuilds when a hint arrives and at least every
+5 s while hints flow (session feeds also re-query Temporal every second; a failed or incomplete
+build is retried at the old poll interval), and a short-lived (2 s) per-tenant read cache serves `/live-snapshot` and
+`/dashboard`. Each API process invalidates that cache for its own writes before the write returns,
+so a read right after a write on the same process never sees the old state. When a limit is set (`SUTR_RATE_*_PER_MIN`, off by default), Sider
+also holds fixed-window per-tenant rate counters for `/ask`, `/manage`, `/agents/run`, `/agents/manager/goal`
+and verified `/inbox` calls. Postgres and Temporal stay the source of truth: no snapshot or PII goes
+into Sider, nothing about money, stock, approvals or budgets depends on it, and while Sider is down,
+slow or failing, streams poll at the old interval and `/live-snapshot` and `/dashboard` run their
+pre-Sider handlers. One limit: if only the worker cannot reach Sider, the API cannot tell, and
+changes the worker makes show up as much as 5 s late (the safety interval) instead of at once.
+Details: [docs/SIDER.md](./docs/SIDER.md).
+
 ### Core Engineering Guarantees
 
 | Problem | How `sutr-os` solves it |
@@ -161,11 +183,25 @@ Then open:
 By default, the inbox runs an offline Hinglish rule extractor (`internal/llm/extractor.go`) so the demo runs with zero API keys. Optional production toggles:
 
 ```bash
-# Hosted OpenAI-compatible LLM (Gemini, OpenAI GPT-4.1/GPT-5/o3, Anthropic Claude, DeepSeek, OpenRouter, Groq)
-# Automatically adapts max_completion_tokens for GPT-5+/o1/o3/o4 and omits response_format for Claude.
+# Anthropic Claude (native Messages API via the official Go SDK, structured outputs for extraction).
+# Setting ANTHROPIC_API_KEY (or CLAUDE_API_KEY) is enough: it defaults to claude-haiku-5-5.
+export ANTHROPIC_API_KEY="your-key"
+export SUTR_LLM_MODEL="claude-haiku-5-5"   # optional: or claude-sonnet-5-5 | claude-opus-5-5
+export SUTR_LLM_EFFORT="medium"            # optional: low | medium | high | xhigh | max (extraction defaults to low)
+
+# Any other OpenAI-compatible LLM (Gemini, OpenAI GPT-4.1/GPT-5/o3, DeepSeek, OpenRouter, Groq)
+# Automatically adapts max_completion_tokens for GPT-5+/o1/o3/o4. A claude-* model or an
+# anthropic.com base URL selects the native provider (override with SUTR_LLM_PROVIDER=openai).
 export SUTR_LLM_API_KEY="your-key"
-export SUTR_LLM_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai" # or https://api.openai.com/v1 | https://api.anthropic.com/v1 | https://api.deepseek.com/v1 | https://openrouter.ai/api/v1
-export SUTR_LLM_MODEL="gemini-2.5-flash" # or gpt-5-mini | gpt-4.1-mini | claude-sonnet-4-5 | deepseek-chat
+export SUTR_LLM_BASE_URL="https://generativelanguage.googleapis.com/v1beta/openai" # or https://api.openai.com/v1 | https://api.deepseek.com/v1 | https://openrouter.ai/api/v1
+export SUTR_LLM_MODEL="gemini-2.5-flash" # or gpt-5-mini | gpt-4.1-mini | deepseek-chat
+
+# With a live LLM key, demo tenants run their proactive loops on the daily cron.
+# Opt back in to 45-90s demo intervals (spends tokens continuously):
+export SUTR_DEMO_SCHEDULES="true"
+
+# The API binds 127.0.0.1:8080 by default. Binding beyond loopback without auth logs an INSECURE warning.
+export HTTP_ADDR="127.0.0.1:8080"
 
 # Zero-trust encryption & HTTP edge guards
 export SUTR_ENCRYPTION_KEY="your-32-byte-secret"       # Client-side AES-256-GCM Temporal PayloadCodec
@@ -174,6 +210,15 @@ export SUTR_REQUIRE_AUTH="true"                        # Fail-closed startup gua
 export SUTR_WEBHOOK_SECRET="your-wa-hmac-secret"       # Enforces X-Hub-Signature-256 on POST /inbox
 export DATABASE_URL="postgres://sutr_app:sutr_app@127.0.0.1:5433/sutr?sslmode=disable" # Non-superuser NOBYPASSRLS role
 export LLM_ACTIVITIES_PER_SECOND="10"                   # Server-side rate cap on sutr-llm queue
+
+# Optional Sider v2.2 bus (docs/SIDER.md). Empty address = not used, behaviour unchanged.
+export SIDER_AUTH_TOKEN="$(openssl rand -hex 32)"      # compose sider's token (it always checks it); never print it
+export SUTR_SIDER_ADDR="127.0.0.1:4000"                # api + worker; host:port of the Sider RESP listener
+export SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN"            # required unless the address is loopback, and always for the compose sider (never logged)
+export SUTR_SIDER_TLS="false"                          # dial Sider over TLS
+export SUTR_SIDER_TIMEOUT_MS="250"                     # per-command deadline; Sider trouble never fails a request
+export SUTR_RATE_LLM_PER_MIN="0"                       # api: per-tenant /ask, /manage, /agents/run, /agents/manager/goal per minute (0 = off; needs Sider; fails open)
+export SUTR_RATE_INBOX_PER_MIN="0"                     # api: per-tenant verified (HMAC/Bearer) /inbox per minute (0 = off; needs Sider; fails open)
 ```
 
 ---
@@ -186,6 +231,8 @@ cmd/
   worker/       Dual autoscaled Temporal workers (sutr-fleet + rate-limited sutr-llm) + schedules
   sim/          Black-box Hinglish karigar & buyer simulator
 internal/
+  changes/      Id-only change hints (tenant + session ids) published after ledger commits
+  sider/        Optional fail-soft Sider v2.2 client: change pub/sub + rate counters (never the source of truth)
   domain/       Pure Go policy (+ AutonomyConfig + DailyAutoSpendLimitPaise), pricing, karigar ranking, reconciliation
   policy/       Deterministic 4-tier Policy Decision Point, CaMeL taint enforcer, per-goal loop detector & circuit breakers
   tools/        Governed Read+Write Tool Registry (CAS split/reassign, PO, WhatsApp, delegation) & 5 AgentSpecs
@@ -208,6 +255,7 @@ migrations/
   004_ddq_hardening.sql      TRANSFER_OUT balance conservation, CaMeL taint columns, TRUNCATE/PAID immutability triggers, sutr_app NOBYPASSRLS + FORCE RLS
 DDQ_REPORT.md        Independent due-diligence report (audited at 827a8f7; findings #1–#12, #14 remediated with regression tests)
 VERIFICATION.md      Independent 9-part verification & performance audit protocol
+docs/SIDER.md        What the optional Sider bus is (and is not) used for, failure behaviour, keys, limits
 LICENSE              MIT License
 CLAUDE.md / AGENTS.md  Auto-discovered audit instructions for Claude Code & coding agents
 ```
@@ -218,8 +266,11 @@ Want to stress-test this repo independently (or have Claude Code / another codin
 
 ```bash
 make up          # Start Postgres (:5433) and Temporal (:7233, UI :8233)
+                 # Optional Sider (:4000): export SIDER_AUTH_TOKEN="$(openssl rand -hex 32)"
+                 #   docker compose --profile sider up -d sider
+                 #   then run bin/api and bin/worker with SUTR_SIDER_ADDR=127.0.0.1:4000 SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN"
 make test        # Unit, Temporal time-skipping workflow, and Postgres concurrency tests
 make demo        # Full live end-to-end demo with chaos crash recovery
-make reset       # Wipe database and re-seed fresh demo factory
-make down        # Stop Docker containers
+make reset       # Wipe database (and Sider volume) and re-seed fresh demo factory
+make down        # Stop Docker containers of every profile (demo, full, sider)
 ```

@@ -10,6 +10,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 
+	"github.com/AryaMajumder38/sutr-os/internal/changes"
 	"github.com/AryaMajumder38/sutr-os/internal/domain"
 )
 
@@ -61,12 +62,15 @@ func (s *Store) CreatePurchaseOrder(ctx context.Context, n NewPurchaseOrder) (Pu
 		RETURNING id, po_code, sku, supplier_name, meters::float8, cost_paise, status, triggered_by, workflow_id, idempotency_key, created_at, received_at`,
 		id, n.TenantID, n.SKU, supplier, n.Meters, n.CostPaise, status, n.TriggeredBy, n.WorkflowID, n.IdempotencyKey).
 		Scan(&po.ID, &po.POCode, &po.SKU, &po.SupplierName, &po.Meters, &po.CostPaise, &po.Status, &po.TriggeredBy, &po.WorkflowID, &po.IdempotencyKey, &po.CreatedAt, &po.ReceivedAt)
+	if err == nil {
+		s.changed(ctx, changes.Change{Tenant: n.TenantID})
+	}
 	return po, err
 }
 
 // UpdatePOStatus transitions a PO status (ORDERED / CANCELLED / RECEIVED).
 func (s *Store) UpdatePOStatus(ctx context.Context, tenantID, poID, status string, e Event) error {
-	return s.InTx(ctx, func(tx pgx.Tx) error {
+	err := s.InTx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE purchase_orders
 			SET status = $3,
 			    received_at = CASE WHEN $3 = 'RECEIVED' THEN COALESCE(received_at, now()) ELSE received_at END
@@ -75,6 +79,11 @@ func (s *Store) UpdatePOStatus(ctx context.Context, tenantID, poID, status strin
 		}
 		return recordEvent(ctx, tx, e)
 	})
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: tenantID})
+	return nil
 }
 
 // ListPurchaseOrders returns recent POs for a factory.
@@ -93,7 +102,7 @@ func (s *Store) ListPurchaseOrders(ctx context.Context, tenantID string, limit i
 
 // ReassignLot transfers an open lot to a different karigar and records audit + message.
 func (s *Store) ReassignLot(ctx context.Context, tenantID, lotID, newKarigarID, newKarigarName, newKarigarPhone, reason, key string) error {
-	return s.InTx(ctx, func(tx pgx.Tx) error {
+	err := s.InTx(ctx, func(tx pgx.Tx) error {
 		var orderID, lotCode, oldKarigar string
 		err := tx.QueryRow(ctx, `SELECT l.order_id, l.lot_code, k.name FROM lots l JOIN karigars k ON k.id = l.karigar_id
 			WHERE l.tenant_id = $1 AND l.id = $2`, tenantID, lotID).Scan(&orderID, &lotCode, &oldKarigar)
@@ -120,6 +129,11 @@ func (s *Store) ReassignLot(ctx context.Context, tenantID, lotID, newKarigarID, 
 			DedupeKey: "reassign-msg:" + key,
 		})
 	})
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: tenantID})
+	return nil
 }
 
 // FindKarigarByName resolves a karigar by exact UUID or escaped name prefix

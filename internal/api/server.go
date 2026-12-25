@@ -29,11 +29,13 @@ import (
 	"go.temporal.io/sdk/temporal"
 
 	"github.com/AryaMajumder38/sutr-os/internal/activities"
+	"github.com/AryaMajumder38/sutr-os/internal/changes"
 	"github.com/AryaMajumder38/sutr-os/internal/domain"
 	"github.com/AryaMajumder38/sutr-os/internal/harness"
 	"github.com/AryaMajumder38/sutr-os/internal/ledger"
 	"github.com/AryaMajumder38/sutr-os/internal/manager"
 	"github.com/AryaMajumder38/sutr-os/internal/policy"
+	"github.com/AryaMajumder38/sutr-os/internal/sider"
 	"github.com/AryaMajumder38/sutr-os/internal/tools"
 	"github.com/AryaMajumder38/sutr-os/internal/workflow"
 )
@@ -84,6 +86,16 @@ type Options struct {
 	RequireAuth           bool                     // fail closed on /v1/ if no valid Bearer token
 	AllowUnsignedWebhooks bool                     // explicit opt-in when auth is enabled without WebhookSecret
 	WebhookSecret         string                   // optional: enforces X-Hub-Signature-256 on POST /inbox
+
+	// Bus is the optional Sider link (nil = Sider off: every handler runs its
+	// pre-Sider code path). When set, live streams share one builder per
+	// tenant woken by change hints, /live-snapshot and /dashboard use a
+	// gen-checked read cache while the tenant's hints are live (old handler
+	// otherwise), and the rate limits below are enforced. cmd/api must set
+	// Store.Changes = WrapChangeSink(bus) for read-your-writes.
+	Bus             *sider.Bus
+	RateLLMPerMin   int // POST /ask, /manage, /agents/run, /agents/manager/goal per tenant; 0 = off
+	RateInboxPerMin int // POST /inbox per tenant, verified (HMAC or Bearer) callers only; 0 = off
 }
 
 // Server wires HTTP to the ledger, Temporal, Harness Engine, and Company Manager.
@@ -98,6 +110,12 @@ type Server struct {
 	RequireAuth           bool
 	AllowUnsignedWebhooks bool
 	WebhookSecret         string
+	Bus                   *sider.Bus
+	RateLLMPerMin         int
+	RateInboxPerMin       int
+
+	live    *liveState // nil unless Bus is set
+	limiter limiter    // nil unless Bus is set
 }
 
 // NewServer constructs a fully initialized, race-free HTTP Server.
@@ -118,7 +136,7 @@ func NewServer(opts Options) *Server {
 		}
 		mgr = manager.New(opts.Store, h, disp, nil)
 	}
-	return &Server{
+	s := &Server{
 		Store:                 opts.Store,
 		Temporal:              opts.Temporal,
 		TaskQueue:             tq,
@@ -129,7 +147,47 @@ func NewServer(opts Options) *Server {
 		RequireAuth:           opts.RequireAuth,
 		AllowUnsignedWebhooks: opts.AllowUnsignedWebhooks,
 		WebhookSecret:         opts.WebhookSecret,
+		Bus:                   opts.Bus,
+		RateLLMPerMin:         opts.RateLLMPerMin,
+		RateInboxPerMin:       opts.RateInboxPerMin,
 	}
+	if opts.Bus != nil {
+		s.live = newLiveState(s, newBusSource(opts.Bus))
+		s.limiter = opts.Bus
+	}
+	return s
+}
+
+// Close stops the live feeds and change subscriptions (Sider path). Open SSE
+// streams return. It does not close Store, Temporal or Bus. Nil-safe and
+// idempotent.
+func (s *Server) Close() error {
+	if s == nil || s.live == nil {
+		return nil
+	}
+	s.live.close()
+	return nil
+}
+
+// WrapChangeSink returns the sink cmd/api sets as Store.Changes. With Sider
+// off (no live state) it returns next unchanged. Otherwise the returned sink
+// first applies each committed change locally and synchronously: when the
+// tenant's signal exists it bumps its gen and wakes the matching feeds, like
+// a received hint (it never creates a signal or subscription). Then it calls
+// next (may be nil), normally the Sider bus. So a GET right after the API's
+// own committed write never gets a pre-write cache entry, whatever the hint
+// latency or loss.
+func (s *Server) WrapChangeSink(next changes.Sink) changes.Sink {
+	if s == nil || s.live == nil {
+		return next
+	}
+	h := s.live.hub
+	return changes.SinkFunc(func(ctx context.Context, c changes.Change) {
+		h.localChanged(c)
+		if next != nil {
+			next.Changed(ctx, c)
+		}
+	})
 }
 
 func (s *Server) taskQueue() string {
@@ -165,10 +223,10 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("POST /v1/tenants/{tenant}/stock/{sku}/restock", s.auth(s.restock))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/memories", s.auth(s.listMemories))
 	mux.HandleFunc("POST /v1/tenants/{tenant}/supervisor/trigger", s.auth(s.triggerSupervisor))
-	mux.HandleFunc("POST /v1/tenants/{tenant}/ask", s.auth(s.ask))
-	mux.HandleFunc("POST /v1/tenants/{tenant}/manage", s.auth(s.manage))
-	mux.HandleFunc("POST /v1/tenants/{tenant}/agents/run", s.auth(s.runAgent))
-	mux.HandleFunc("POST /v1/tenants/{tenant}/agents/manager/goal", s.auth(s.sendPersistentManagerGoal))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/ask", s.auth(s.rateLimited(rateGroupLLM, s.ask)))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/manage", s.auth(s.rateLimited(rateGroupLLM, s.manage)))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/agents/run", s.auth(s.rateLimited(rateGroupLLM, s.runAgent)))
+	mux.HandleFunc("POST /v1/tenants/{tenant}/agents/manager/goal", s.auth(s.rateLimited(rateGroupLLM, s.sendPersistentManagerGoal)))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-specs", s.auth(s.agentSpecs))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-stream", s.auth(s.streamFleetSessions))
 	mux.HandleFunc("GET /v1/tenants/{tenant}/agent-sessions", s.auth(s.listAgentSessions))
@@ -271,12 +329,17 @@ func decodeLimited(w http.ResponseWriter, r *http.Request, dst any) error {
 }
 
 func (s *Server) dashboard(w http.ResponseWriter, r *http.Request) {
+	if s.live != nil && s.dashboardCached(w, r) {
+		return
+	}
 	d, err := s.Store.Dashboard(r.Context(), r.PathValue("tenant"))
 	if errors.Is(err, ledger.ErrNotFound) {
+		s.live.oldPathFailed(r.PathValue("tenant"))
 		writeErr(w, 404, "unknown tenant")
 		return
 	}
 	if err != nil {
+		s.live.oldPathFailed(r.PathValue("tenant"))
 		slog.Error("dashboard failed", "err", err)
 		writeErr(w, 500, "failed to load dashboard")
 		return
@@ -844,11 +907,14 @@ func (s *Server) inbox(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 413, "request payload too large")
 		return
 	}
+	// verified: the caller passed the HMAC or the Bearer check below.
+	verified := false
 	if s.WebhookSecret != "" {
 		if !verifyHMAC256(rawBody, r.Header.Get("X-Hub-Signature-256"), s.WebhookSecret) {
 			writeErr(w, 401, "invalid webhook signature")
 			return
 		}
+		verified = true
 	} else if s.authEnabled() && !s.AllowUnsignedWebhooks {
 		// DDQ Finding #6: when API auth is enabled without a webhook secret, do not
 		// leave /inbox open to anonymous callers — require a valid Bearer token.
@@ -865,6 +931,14 @@ func (s *Server) inbox(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 403, "cross-tenant access denied")
 			return
 		}
+		verified = true
+	}
+	// Rate limit only verified callers (HMAC or Bearer above). With unsigned
+	// webhooks allowed, or auth off and no secret, nobody is verified and the
+	// limit is skipped: otherwise an anonymous flood could use up the
+	// tenant's quota and get its real webhook traffic refused.
+	if verified && !s.allowRate(w, r, rateGroupInbox) {
+		return
 	}
 
 	var req inboxReq

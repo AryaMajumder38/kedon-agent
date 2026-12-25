@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/AryaMajumder38/sutr-os/internal/changes"
 )
 
 // HarnessRun is one immutable telemetry record for an intent-scoped harness
@@ -45,7 +47,12 @@ func (s *Store) RecordHarnessRun(ctx context.Context, r HarnessRun) error {
 		r.TenantID, r.HarnessName, r.Intent, r.SenderRole, r.Prompt, r.Answer,
 		allowed, called, blocked, r.Steps, r.LatencyMs,
 		r.PromptTokens, r.CompletionTokens, r.TotalTokens, r.Source, r.Verified)
-	return err
+	if err != nil {
+		return err
+	}
+	// No live view reads harness_runs; tenant-only hint for uniformity (see Store.changed).
+	s.changed(ctx, changes.Change{Tenant: r.TenantID})
+	return nil
 }
 
 // ListHarnessRuns returns recent harness executions for one factory.

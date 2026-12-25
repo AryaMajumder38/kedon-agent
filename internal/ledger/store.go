@@ -8,12 +8,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"runtime"
+	"sync/atomic"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/AryaMajumder38/sutr-os/internal/changes"
 )
 
 // ErrNotFound is returned when a row does not exist for this tenant.
@@ -22,6 +26,51 @@ var ErrNotFound = errors.New("not found")
 // Store wraps a pgx connection pool.
 type Store struct {
 	Pool *pgxpool.Pool
+	// Changes, when set, receives an id-only hint after each write commits
+	// (never inside a transaction). Nil means no hints. A sink must never
+	// block or fail the write; see internal/changes.
+	Changes changes.Sink
+}
+
+// changed forwards a post-commit hint to s.Changes, if any.
+//
+// Rules every mutating Store method follows (TestEveryWriteMethodPublishesChange
+// keeps new methods honest):
+//   - call it exactly once, after the write committed: after InTx/InTenantTx
+//     returned nil or after the autocommit Exec/QueryRow().Scan succeeded, never
+//     inside a transaction closure, and never when the write failed;
+//   - always name the tenant; add the agent workflow ids whose session view the
+//     write touches (Sessions), or AllSessions when they are not known;
+//   - writes that no live view reads today (inbox rows, harness runs) still
+//     publish a tenant-only hint: it is cheap, keeps the rule uniform, and a
+//     future view of those tables gets push updates for free.
+//
+// A hint is advisory: a missed one only delays a view until its safety poll,
+// a spurious one only costs a rebuild. The sink must never affect the write,
+// so a panicking sink is contained here (the commit already happened).
+func (s *Store) changed(ctx context.Context, c changes.Change) {
+	if s == nil || s.Changes == nil {
+		return
+	}
+	c.Tenant = changes.TenantKey(c.Tenant)
+	if c.Tenant == "" {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil && sinkPanicLogged.CompareAndSwap(false, true) {
+			slog.Error("ledger: change sink panicked; hint dropped (logged once)", "panic", fmt.Sprint(r))
+		}
+	}()
+	s.Changes.Changed(ctx, c)
+}
+
+// sinkPanicLogged makes a misbehaving sink log once per process, not per write.
+var sinkPanicLogged atomic.Bool
+
+// sessionChange is a tenant change naming the agent workflow ids whose session
+// view changed. Empty and duplicate ids are dropped.
+func sessionChange(tenant string, workflowIDs ...string) changes.Change {
+	return changes.Merge(changes.Change{Tenant: tenant, Sessions: workflowIDs}, changes.Change{})
 }
 
 // Open connects to Postgres with a production-tuned pgxpool sized for concurrent
@@ -99,7 +148,13 @@ func recordEvent(ctx context.Context, q querier, e Event) error {
 }
 
 // RecordEvent writes an audit event outside of a larger transaction.
-func (s *Store) RecordEvent(ctx context.Context, e Event) error { return recordEvent(ctx, s.Pool, e) }
+func (s *Store) RecordEvent(ctx context.Context, e Event) error {
+	if err := recordEvent(ctx, s.Pool, e); err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: e.TenantID})
+	return nil
+}
 
 // Message is an outbound WhatsApp message from an agent.
 type Message struct {
@@ -122,7 +177,11 @@ func enqueueMessage(ctx context.Context, q querier, m Message) error {
 
 // SendMessage queues an outbound message (idempotent).
 func (s *Store) SendMessage(ctx context.Context, m Message) error {
-	return enqueueMessage(ctx, s.Pool, m)
+	if err := enqueueMessage(ctx, s.Pool, m); err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: m.TenantID})
+	return nil
 }
 
 // Finding is money the fleet caught leaking.
@@ -147,7 +206,11 @@ func recordFinding(ctx context.Context, q querier, f Finding) error {
 
 // RecordFinding stores a leak finding (idempotent).
 func (s *Store) RecordFinding(ctx context.Context, f Finding) error {
-	return recordFinding(ctx, s.Pool, f)
+	if err := recordFinding(ctx, s.Pool, f); err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: f.TenantID})
+	return nil
 }
 
 func orEmpty(v any) any {

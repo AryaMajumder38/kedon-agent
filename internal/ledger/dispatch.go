@@ -6,6 +6,8 @@ import (
 	"errors"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/AryaMajumder38/sutr-os/internal/changes"
 )
 
 // Shipment is a dispatched consignment.
@@ -37,13 +39,16 @@ func (s *Store) BookShipment(ctx context.Context, tenantID, orderID string, sh S
 		}
 		return enqueueMessage(ctx, tx, msg)
 	})
+	if err == nil {
+		s.changed(ctx, changes.Change{Tenant: tenantID})
+	}
 	return out, err
 }
 
 // ConfirmDelivery marks goods received and raises the buyer invoice in one transaction.
 func (s *Store) ConfirmDelivery(ctx context.Context, tenantID, orderID, receivedBy, proof string,
 	invoiceNo string, pieces int, amountPaise int64, e Event, msg Message) error {
-	return s.InTx(ctx, func(tx pgx.Tx) error {
+	err := s.InTx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE deliveries SET status = 'DELIVERED', received_by = $3, proof_of_delivery = $4,
 			delivered_at = COALESCE(delivered_at, now()) WHERE tenant_id = $1 AND order_id = $2`,
 			tenantID, orderID, receivedBy, proof); err != nil {
@@ -63,6 +68,11 @@ func (s *Store) ConfirmDelivery(ctx context.Context, tenantID, orderID, received
 		}
 		return enqueueMessage(ctx, tx, msg)
 	})
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: tenantID})
+	return nil
 }
 
 // PnL is the Accounts agent's closing statement for an order, computed from the ledger.
@@ -98,10 +108,17 @@ func (s *Store) SaveInbox(ctx context.Context, tenantID, externalID, sender, bod
 	err := s.Pool.QueryRow(ctx, `INSERT INTO inbox_messages (tenant_id, external_id, sender, body)
 		VALUES ($1, $2, $3, $4) ON CONFLICT (tenant_id, external_id) DO NOTHING RETURNING id`,
 		tenantID, externalID, sender, body).Scan(&id)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return "", false, nil
+	inserted := true
+	if errors.Is(err, pgx.ErrNoRows) { // duplicate external id: seen before
+		id, inserted, err = "", false, nil
 	}
-	return id, err == nil, err
+	if err != nil {
+		return id, false, err
+	}
+	// No live view reads inbox_messages; the tenant-only hint is kept for
+	// uniformity (see Store.changed).
+	s.changed(ctx, changes.Change{Tenant: tenantID})
+	return id, inserted, nil
 }
 
 // UpdateInbox stores what the LLM extracted and where it was routed.
@@ -109,5 +126,9 @@ func (s *Store) UpdateInbox(ctx context.Context, tenantID, externalID, status st
 	raw, _ := json.Marshal(extraction)
 	_, err := s.Pool.Exec(ctx, `UPDATE inbox_messages SET status = $3, extraction = $4
 		WHERE tenant_id = $1 AND external_id = $2`, tenantID, externalID, status, raw)
-	return err
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: tenantID})
+	return nil
 }

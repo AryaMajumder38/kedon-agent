@@ -24,6 +24,7 @@ To evaluate this fairly, note what is **real** vs. **simulated** in this repo:
   - **Postgres local dev default role:** `004_ddq_hardening.sql` creates `sutr_app` (`NOSUPERUSER NOBYPASSRLS`) with `FORCE ROW LEVEL SECURITY` (tested live in `TestDDQ6_NonSuperuserAppRoleEnforcesStrictRLSIsolation`), while local `docker-compose.yml` defaults to `sutr` so migrations & seed scripts run cleanly; set `DATABASE_URL=postgres://sutr_app:sutr_app@...` to enforce strict tenant RLS on every connection.
   - **Offline LLM mode:** When `SUTR_LLM_API_KEY` is unset, extraction uses deterministic Hinglish rules (`internal/llm/extractor.go`) and agents use memory-backed heuristics (`internal/agent/factory_agents.go`). Set `SUTR_LLM_API_KEY` (+ optional `SUTR_LLM_BASE_URL`, `SUTR_LLM_MODEL`) to test with a real hosted LLM.
   - **Time compression:** Seeded demo tenant sets `policy.day_seconds = 6` (1 factory day = 6 seconds) so weeks of timers can be observed in minutes.
+- **Optional, off by default:** the **Sider v2.2 bus** (`SUTR_SIDER_ADDR`, compose profile `sider`). It carries only id-only change hints (so live views rebuild on commit instead of polling) and per-tenant rate-limit counters. Postgres and Temporal stay the source of truth; no snapshot, name, phone or message body goes into Sider; with Sider unset, down or slow every path falls back to the pre-Sider Postgres polling (one limit: if only the worker cannot reach Sider, the API cannot tell, and worker-made changes show up to 5 s late). See [docs/SIDER.md](./docs/SIDER.md).
 
 ---
 
@@ -48,6 +49,9 @@ To evaluate this fairly, note what is **real** vs. **simulated** in this repo:
 | `internal/manager/` | End-to-end **Company Manager Orchestrator** (`CREATE_ORDER`, `PROCURE_STOCK`, `REASSIGN_LOT`, `COMPANY_BRIEF` + query delegation, synchronous Update dispatch) |
 | `internal/activities/` | Idempotent Temporal activities (`LoadAgentContext`, `ReasonOneTurn`, `EvaluateToolPolicy`, `ExecuteGovernedTool`, `CompactAgentMemory` + factory sinks + heartbeats) + `Chaos.CrashAfterTransfer` |
 | `internal/workflow/` | **`AutonomousAgentWorkflow`** (durable ReAct loop + self-correction + mid-loop HITL + delegation DAG + race-free `ContinueAsNew`) + deterministic sinks (`OrderWorkflow`, `LotWorkflow`, `PaymentWorkflow`, `DispatchWorkflow`, `PurchaseWorkflow`, `InboxWorkflow`, `FactorySupervisorWorkflow`), `WorkflowReplayer` tests |
+| `internal/changes/` | Id-only change hints (`Change{Tenant, Sessions, AllSessions}`), `sutr:changed:<tenant>` channel names, encode/decode/merge |
+| `internal/sider/` | Optional fail-soft Sider v2.2 client: async post-commit publish, per-tenant subscriptions (with down/resync events), fixed-window `Allow` rate counters, breaker; `sidertest` starts a real Sider binary for tests |
+| `docs/SIDER.md` | What Sider is and is not used for, data that never goes into it, failure behaviour, keys/channels/TTLs, races, deployment |
 | `internal/schedule/` | Idempotent Temporal Schedule registration (`Asia/Kolkata`, jittered `standup`, `stock_audit`, `quality_audit`, `invoice_chase`) |
 | `internal/api/` | HTTP routes (`/live`, `/live-stream`, `/agents`, `/agents/run`, `/agent-sessions`, `/agent-stream`, `/tool-executions`, `/manage`, `/ask`, Temporal-first `/inbox`, synchronous Update `/resolve`) + embedded Live Stage (`live.html`), Agent Harness Session UI (`agents.html`), and Fleet Console (`console.html`) |
 | `web/` | Next.js 15 + React 19 + `@xyflow/react` + Tailwind v4 live editorial frontend (`:3000`), SSE proxy (`/api/live-stream`), interactive React Flow agent graph, New Order & Agent Inspector modals, and zero-install `web/Dockerfile` |
@@ -78,6 +82,17 @@ To evaluate this fairly, note what is **real** vs. **simulated** in this repo:
   make build
   (cd web && npm install && npm run build)
   ```
+- **Optional Sider v2.2 bus (opt-in; the stack must work identically without it):**
+  ```bash
+  export SIDER_AUTH_TOKEN="$(openssl rand -hex 32)"     # never print it
+  # Docker: api/worker reach it as sider:4000
+  SUTR_SIDER_ADDR=sider:4000 docker compose --profile full --profile sider up --build -d
+  # Host binaries: start only the sider container, then point bin/api and bin/worker at it.
+  # The compose sider always checks the token, even through 127.0.0.1:4000: keep SUTR_SIDER_TOKEN set.
+  docker compose --profile sider up -d sider
+  SUTR_SIDER_ADDR=127.0.0.1:4000 SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN" ./bin/worker &
+  SUTR_SIDER_ADDR=127.0.0.1:4000 SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN" ./bin/api &
+  ```
 
 Live UIs once running:
 - **Next.js Live Editorial UI:** `http://127.0.0.1:3000`
@@ -91,15 +106,22 @@ Key environment variables (all optional; defaults match `docker-compose.yml`):
 - `TEMPORAL_ADDRESS` (default `127.0.0.1:7233`)
 - `TEMPORAL_TASK_QUEUE` (default `sutr-fleet`), `TEMPORAL_LLM_TASK_QUEUE` (default `sutr-llm`)
 - `LLM_ACTIVITIES_PER_SECOND` (default `10`), `SUTR_BOOTSTRAP_SCHEDULES` (default `true`)
-- `HTTP_ADDR` (default `:8080`)
+- `HTTP_ADDR` (default `127.0.0.1:8080`; the compose `api` container sets `:8080` and publishes it on host loopback only)
 - `SUTR_ENCRYPTION_KEY` (optional: enables client-side AES-256-GCM Temporal payload encryption)
 - `SUTR_AUTH_TOKENS` (recommended: comma-separated `token:tenantUUID:role` bindings; server-bound tenant & role)
 - `SUTR_REQUIRE_AUTH` (fail-closed startup guard requiring auth tokens/API key)
 - `SUTR_API_KEY` (legacy fallback single Bearer token)
 - `SUTR_WEBHOOK_SECRET` (enforces `X-Hub-Signature-256` HMAC on `POST /inbox`; required when auth is enabled unless `SUTR_ALLOW_UNSIGNED_WEBHOOKS=true`)
 - `SUTR_CHAOS_CRASH_AFTER_TRANSFER=true` (kills worker with `exit 137` right after first bank transfer, before Postgres records `PAID`)
-- `SUTR_LLM_API_KEY`, `SUTR_LLM_BASE_URL`, `SUTR_LLM_MODEL` (optional hosted LLM)
+- `ANTHROPIC_API_KEY` / `CLAUDE_API_KEY` (optional: native Anthropic Messages API, defaults to `claude-haiku-5-5`), `SUTR_LLM_EFFORT`, `SUTR_LLM_PROVIDER`
+- `SUTR_LLM_API_KEY`, `SUTR_LLM_BASE_URL`, `SUTR_LLM_MODEL` (optional hosted OpenAI-compatible LLM)
+- `SUTR_DEMO_SCHEDULES` (45-90s demo-tenant loops; default on only in offline mode)
+- `DATABASE_APP_URL` (optional: `sutr_app` URL for the RLS test; derived from `DATABASE_URL` when unset)
 - `WORKER_MAX_CONCURRENT_ACTIVITIES`, `WORKER_MAX_CONCURRENT_WORKFLOWS`
+- `SUTR_SIDER_ADDR` (optional, api + worker: Sider `host:port`; empty = Sider not used and behaviour unchanged), `SUTR_SIDER_TOKEN` (required unless the address is loopback; startup logs one error and runs without Sider otherwise; always required against the compose `sider`, even through `127.0.0.1:4000`, or every command fails auth and the stack runs on polling; never logged), `SUTR_SIDER_TLS` (default `false`), `SUTR_SIDER_TIMEOUT_MS` (per-command deadline, default `250`)
+- `SUTR_RATE_LLM_PER_MIN` (api: per-tenant requests/min on `/ask`, `/manage`, `/agents/run`, `/agents/manager/goal`), `SUTR_RATE_INBOX_PER_MIN` (api: per-tenant `/inbox` per minute, counting only verified HMAC or Bearer callers, none when `SUTR_ALLOW_UNSIGNED_WEBHOOKS=true` without a webhook secret); default `0` = off, need Sider, fail open when it is unreachable; refusals are `429` with `Retry-After`
+- `SIDER_AUTH_TOKEN` (compose only: the `sider` service refuses to start without it; also passed to api/worker as `SUTR_SIDER_TOKEN`)
+- `SIDER_BIN` (tests only: path to a Sider 2.2.x server binary. The real-Sider tests use `SIDER_BIN` (a Sider 2.2.x server binary; a missing path or another version fails), else a `sider` 2.2.x on `PATH`, and skip if neither is found)
 
 ---
 
@@ -114,7 +136,15 @@ go test -race -v -count=1 ./internal/...
 (cd web && npm run typecheck && npm run build)
 ```
 Verify:
-- Zero compiler warnings, zero vet issues, **zero data races** across all 11 tested Go packages (`activities`, `agent`, `api`, `codec`, `domain`, `harness`, `ledger`, `llm`, `manager`, `policy`, `workflow`).
+- Zero compiler warnings, zero vet issues, **zero data races** across every tested Go package (`activities`, `agent`, `api`, `changes`, `codec`, `config`, `domain`, `harness`, `ledger`, `llm`, `manager`, `policy`, `sider`, `workflow`).
+- **Sider tests:** unit tests (nil bus, token rule, non-blocking publish, fail-open limits, fake change sources in `internal/api`) always run. The integration tests start a real Sider 2.2 binary on a free loopback port with a temp data dir and a random token, and use `SIDER_BIN` (a Sider 2.2.x server binary; a missing path or another version fails), else a `sider` 2.2.x on `PATH`, and skip if neither is found (they **skip** only then):
+  ```bash
+  # build a binary from the tagged source (or use one you already have)
+  git clone --depth 1 --branch v2.2.0 https://github.com/AgnibhaRay/sider.git /tmp/sider-src
+  (cd /tmp/sider-src && CGO_ENABLED=0 go build -o /tmp/sider main.go)
+  SIDER_BIN=/tmp/sider go test -race -v -count=1 ./internal/sider/... ./internal/ledger/... ./internal/api/...
+  ```
+  Confirm they ran (not `SKIP`): publish/subscribe round trip with tenant isolation, wrong token, rate counters with TTLs, Sider killed mid-subscription (`EventDown`) and restarted (`EventResync`), and the end-to-end restock-to-`orchestration`-frame test that keeps streaming while Sider is down.
 - Confirm Postgres integration tests actually ran against `:5433` (not skipped!), including `TestCAS_SplitLotAndReassignRejectStaleVersion`, `TestToolExecutions_IdempotencyAndTurnsObservationMasking`, `TestAgentHarness_LivePostgresEndpointsAndSSE`, and `TestLiveOrchestration_SnapshotAndSSE`.
 - Confirm Next.js 15 TypeScript check and production build exit `0`.
 
@@ -176,15 +206,25 @@ With `bin/api` and `bin/worker` running, test `POST /v1/tenants/{tenant}/manage`
 
 ### Check 8: Performance & Concurrency Benchmarking
 Run load tests against the running stack and report concrete numbers:
-1. **Dashboard fan-out latency:** Benchmark `GET /v1/tenants/{tenant}/dashboard` with 20–50 concurrent clients (measures the 12-query `errgroup` fan-out over `pgxpool`). Check p50, p95, p99, error rate, and Postgres connection count.
+1. **Dashboard fan-out latency:** Benchmark `GET /v1/tenants/{tenant}/dashboard` with 20–50 concurrent clients (measures the 12-query `errgroup` fan-out over `pgxpool`). Run it with `SUTR_SIDER_ADDR` empty: with Sider live, `/dashboard` is answered from a 2 s per-tenant in-process cache and a miss builds the full live snapshot, so the numbers would be cache hits. Optionally report a second run with Sider and label it as such. Check p50, p95, p99, error rate, and Postgres connection count.
 2. **Webhook burst & deduplication:** Fire 100 concurrent `POST /v1/tenants/{tenant}/inbox` requests (50 unique messages + 50 duplicate `external_id` retries). Verify zero 5xx errors, exact duplicate detection (`"duplicate": true`), and clean Temporal worker processing.
 3. **Multi-order concurrency:** Spawn 10–20 simultaneous orders and monitor worker CPU/RSS memory, goroutine count, and Temporal task queue lag.
 4. **Horizontal worker scaling:** Start **2–3 concurrent `./bin/worker` processes** on `sutr-fleet`, kill one mid-load, and verify remaining workers seamlessly absorb all tasks with zero duplicate payouts or dropped signals.
+5. **Live-view load with and without Sider:** run the same experiment twice, once with `SUTR_SIDER_ADDR` empty and once pointing at Sider, with 1 and with 2 API processes (`HTTP_ADDR=127.0.0.1:8080` and `127.0.0.1:8081`, same `DATABASE_URL`) plus one worker:
+   - Keep the pipeline LLM-free: unset `ANTHROPIC_API_KEY`, `CLAUDE_API_KEY`, `SUTR_LLM_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY` and `GROQ_API_KEY` for api and worker. For compose, unset them in the shell too: `--env-file /dev/null` only skips `.env`, and compose still substitutes keys exported in the shell (e.g. `env -u ANTHROPIC_API_KEY -u CLAUDE_API_KEY -u SUTR_LLM_API_KEY docker compose --env-file /dev/null ...`). Close console tabs and stop `cmd/sim` (they poll `/dashboard`), or account for them.
+   - **Turn off the demo loops.** Without an LLM key the worker defaults to `SUTR_DEMO_SCHEDULES=true` and registers the demo tenant's supervisor schedules every 45-90 s; each run commits and publishes hints, so the idle window is not idle. Start the worker with `SUTR_DEMO_SCHEDULES=false` (or `SUTR_BOOTSTRAP_SCHEDULES=false`); compose passes both through, e.g. `SUTR_DEMO_SCHEDULES=false SUTR_SIDER_ADDR=sider:4000 docker compose --env-file /dev/null --profile full --profile sider up -d` (keep `SUTR_SIDER_ADDR` and an exported `SIDER_AUTH_TOKEN` on every such command, or compose recreates api and worker without Sider; check that the api logs `sider live views enabled` and the worker `sider change hints enabled`). Schedules that already exist are not updated, so also pause or delete the existing `sutr-<kind>-<tenant>` schedules in Temporal (UI `:8233` or `temporal schedule delete`), reset the stack (`docker compose --profile full --profile demo --profile sider down -v`; `down` leaves services of profiles you do not name running), or measure on a tenant other than the demo one.
+   - Open N SSE clients (e.g. 1, 20, 100) on one tenant's `/live-stream`, spread across the API processes.
+   - **Idle window:** take `pg_stat_database` deltas (`xact_commit + xact_rollback`, `tup_returned`) for the sutr database over e.g. 60 s. Without Sider this grows with N (every stream polls); with Sider it should be roughly one build per API process per safety interval (5 s), independent of N.
+   - **Change window:** `POST /v1/tenants/{tenant}/stock/{sku}/restock` every few seconds and measure, per client, the time from the restock response to the first `orchestration` event carrying the new `available_meters` (p50/p95/max).
+   - Then kill Sider mid-run and confirm streams keep updating (polling, at the old interval; `/dashboard` and `/live-snapshot` on their pre-Sider handlers) and that one warning per state change and kind is logged (commands; in the API also subscriptions), not one per request; restart it and confirm push resumes.
+   - Known limit: if only the worker cannot reach Sider (e.g. a wrong worker token), the API cannot detect it. Worker-made changes then show up only on the 5 s safety interval, while the API's own writes still show at once. Check the worker log for `sider unreachable`.
+   - Watch the connection count: each process opens up to `max(16, GOMAXPROCS*4)` Postgres connections, so 2 APIs + 1 worker can approach Postgres's default `max_connections = 100`.
+   - Record results in [docs/SIDER.md](./docs/SIDER.md) ("Measured results").
 
 ### Check 9: Live Frontend, Multi-Tab SSE & Interactive HITL UI Verification
 Verify every user-facing UI works empirically against the live stack (using a browser tool or headless Playwright/curl checks):
 1. **All 4 UIs load cleanly:** `http://127.0.0.1:3000/`, `http://127.0.0.1:8080/agents`, `http://127.0.0.1:8080/live`, and `http://127.0.0.1:8080/` all return HTTP 200 with zero browser console errors and zero failed network requests.
-2. **Multi-tab SSE resilience:** Open `/live` and `/agents` simultaneously (plus `:3000` via `/api/live-stream`). Confirm SSE streams stay live without exhausting HTTP/1.1's 6-connection per-origin pool — launching a new agent from `/agents` (`+ Launch Agent`) or dispatching a directive from `:3000` must succeed immediately without hanging.
+2. **Multi-tab SSE resilience:** Open `/live` and `/agents` simultaneously (plus `:3000` via `/api/live-stream`). Confirm SSE streams stay live without exhausting HTTP/1.1's 6-connection per-origin pool — launching a new agent from `/agents` (`+ Launch Agent`) or dispatching a directive from `:3000` must succeed immediately without hanging. Repeat with Sider enabled: the event names (`orchestration`, `fleet`, `snapshot`) and JSON shape must be identical, updates should arrive right after each commit, and stopping the `sider` container must not break any open tab.
 3. **Interactive Graph & Modals (`:3000`):** Switch to the **Graph** tab, click an agent node directly (e.g., `Fabric & Purchase` or `Company Manager`), confirm the inspector modal opens with accurate PO costs (`cost_paise`) and `#session=` deep link into `/agents`, and test the **New order** modal + **Memory** tab governance caps.
 4. **Live Tier-2 HITL Approve / Reject & Replan (`/agents`):** Launch a mission proposing a PO above the `₹50,000` auto-PO cap (e.g. 500m of `cambric-ivory`). Confirm the inline amber **Tier-2 Tool Approval Required** card appears live, submit **Reject & Replan** with an owner note (e.g. `"Too expensive, order 150m instead"`), and verify the agent replans cleanly and displays turns in strict chronological order (`Turn 0 → Turn 1 → ... → Session Outcome`).
 

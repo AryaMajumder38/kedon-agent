@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/AryaMajumder38/sutr-os/internal/changes"
 )
 
 // Memory is one long-term episodic fact distilled over months of factory operations.
@@ -64,7 +66,11 @@ func (s *Store) Remember(ctx context.Context, m NewMemory) error {
 		    observations = agent_memories.observations + 1,
 		    last_observed_at = now()`,
 		m.TenantID, m.EntityType, m.EntityID, m.EntityName, m.Fact, hash, conf, taint)
-	return err
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: m.TenantID})
+	return nil
 }
 
 // RecallMemories fetches the top-K relevant memories for one entity (or all

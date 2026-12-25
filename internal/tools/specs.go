@@ -5,7 +5,19 @@
 // and optimistic concurrency control (CAS).
 package tools
 
-import "github.com/AryaMajumder38/sutr-os/internal/domain"
+import (
+	"fmt"
+
+	"github.com/AryaMajumder38/sutr-os/internal/domain"
+)
+
+// MaxToolCallsPerTurn caps tool calls the agent loop executes per LLM turn;
+// extra calls are denied with TOO_MANY_TOOLS. It is stated in every persona's
+// system prompt so models plan within it instead of burning a turn on a denial.
+const MaxToolCallsPerTurn = 4
+
+// ToolBudgetPrinciple is appended to every persona system prompt.
+var ToolBudgetPrinciple = fmt.Sprintf("\nTOOL BUDGET: Call at most %d tools per turn. If you need more reads, pick the most important ones now and request the rest on your next turn.", MaxToolCallsPerTurn)
 
 // AgentSpec defines one autonomous specialist persona.
 // SystemPrompt prefixes are strictly static (no timestamps/volatile IDs) to

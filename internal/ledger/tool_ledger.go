@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/AryaMajumder38/sutr-os/internal/changes"
 )
 
 // AgentSession tracks one durable autonomous agent workflow mission/entity.
@@ -113,7 +115,12 @@ func (s *Store) UpsertAgentSession(ctx context.Context, sess AgentSession) error
 		sess.ParentWorkflowID, sess.DelegationDepth, taint, status,
 		sess.Turns, sess.PromptTokens, sess.CompletionTokens, sess.TotalTokens,
 		sess.WritesExecuted, sess.HITLApprovals, sess.RollingSummary, sess.FinalSummary)
-	return err
+	if err != nil {
+		return err
+	}
+	// The parent's session view lists its children, so it changed too.
+	s.changed(ctx, sessionChange(sess.TenantID, sess.WorkflowID, sess.ParentWorkflowID))
+	return nil
 }
 
 // GetAgentSession loads one session for a tenant.
@@ -202,7 +209,11 @@ func (s *Store) AppendAgentTurn(ctx context.Context, t AgentTurn) error {
 		INSERT INTO agent_turns (tenant_id, workflow_id, turn_no, role, content, tool_calls_json, tool_call_id, tool_name, summary_stub, tokens)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
 		t.TenantID, t.WorkflowID, t.TurnNo, t.Role, t.Content, tc, t.ToolCallID, t.ToolName, stub, t.Tokens)
-	return err
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, sessionChange(t.TenantID, t.WorkflowID))
+	return nil
 }
 
 // LoadAgentTurnsForContext loads recent turns and applies Anthropic/Manus
@@ -278,6 +289,7 @@ func (s *Store) ClaimToolExecution(ctx context.Context, in ToolExecution) (ToolE
 	if err != nil {
 		return out, false, err
 	}
+	s.changed(ctx, sessionChange(in.TenantID, out.WorkflowID, in.WorkflowID))
 	alreadyDone := !inserted && out.Status != "PENDING"
 	return out, alreadyDone, nil
 }
@@ -285,15 +297,26 @@ func (s *Store) ClaimToolExecution(ctx context.Context, in ToolExecution) (ToolE
 // CompleteToolExecution finalizes a claimed tool execution with its JSON receipt.
 func (s *Store) CompleteToolExecution(ctx context.Context, tenantID, idempotencyKey, status string, result any, escalationID string) error {
 	raw, _ := json.Marshal(orEmpty(result))
-	_, err := s.Pool.Exec(ctx, `
+	// RETURNING workflow_id names the session view to refresh without changing
+	// the signature. (tenant_id, idempotency_key) is unique: at most one row.
+	var workflowID string
+	err := s.Pool.QueryRow(ctx, `
 		UPDATE tool_executions
 		SET status = $3,
 		    result_json = $4,
 		    escalation_id = COALESCE(NULLIF($5,'')::uuid, escalation_id),
 		    completed_at = now()
-		WHERE tenant_id = $1 AND idempotency_key = $2`,
-		tenantID, idempotencyKey, status, raw, escalationID)
-	return err
+		WHERE tenant_id = $1 AND idempotency_key = $2
+		RETURNING workflow_id`,
+		tenantID, idempotencyKey, status, raw, escalationID).Scan(&workflowID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil // no such claim: nothing changed, as before (no error, no hint)
+	}
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, sessionChange(tenantID, workflowID))
+	return nil
 }
 
 // ListToolExecutions returns recent tool execution receipts for audit & console.
@@ -354,6 +377,10 @@ func (s *Store) RecordDailyUsage(ctx context.Context, tenantID string, addTokens
 		RETURNING tenant_id, day, tokens_used, llm_calls, auto_writes, auto_spend_paise`,
 		tenantID, addTokens, addLLMCalls, addAutoWrites, addSpendPaise).
 		Scan(&u.TenantID, &u.Day, &u.TokensUsed, &u.LLMCalls, &u.AutoWrites, &u.AutoSpendPaise)
+	if err == nil {
+		// Every session view of the tenant shows today's usage.
+		s.changed(ctx, changes.Change{Tenant: tenantID, AllSessions: true})
+	}
 	return u, err
 }
 

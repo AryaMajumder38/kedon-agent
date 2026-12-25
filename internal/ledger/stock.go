@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/AryaMajumder38/sutr-os/internal/changes"
 	"github.com/AryaMajumder38/sutr-os/internal/domain"
 )
 
@@ -112,6 +113,9 @@ func (s *Store) ReserveStock(ctx context.Context, in StockIntent) (StockReservat
 			Message: msg, Data: res, DedupeKey: "stock-res:" + in.IdempotencyKey,
 		})
 	})
+	if err == nil {
+		s.changed(ctx, changes.Change{Tenant: in.TenantID})
+	}
 	return res, err
 }
 
@@ -185,13 +189,16 @@ func (s *Store) ReleaseStock(ctx context.Context, in StockIntent, reserveKey str
 			DedupeKey: "stock-rel:" + in.IdempotencyKey,
 		})
 	})
+	if err == nil {
+		s.changed(ctx, changes.Change{Tenant: in.TenantID})
+	}
 	return released, err
 }
 
 // ConsumeStock marks reserved fabric as physically issued to the first stage.
 // Locks the SKU row first so concurrent ReleaseStock sees the CONSUME atomically.
 func (s *Store) ConsumeStock(ctx context.Context, in StockIntent) error {
-	return s.InTenantTx(ctx, in.TenantID, func(tx pgx.Tx) error {
+	err := s.InTenantTx(ctx, in.TenantID, func(tx pgx.Tx) error {
 		var dummy float64
 		if err := tx.QueryRow(ctx, `SELECT reserved_meters::float8 FROM fabric_stock
 			WHERE tenant_id = $1 AND sku = $2 FOR UPDATE`, in.TenantID, in.SKU).Scan(&dummy); err != nil {
@@ -215,6 +222,11 @@ func (s *Store) ConsumeStock(ctx context.Context, in StockIntent) error {
 			DedupeKey: "stock-con:" + in.IdempotencyKey,
 		})
 	})
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: in.TenantID})
+	return nil
 }
 
 // RestockFabric records newly arrived fabric rolls (e.g. from a Purchase Order).
@@ -244,6 +256,9 @@ func (s *Store) RestockFabric(ctx context.Context, in StockIntent) (float64, err
 		return tx.QueryRow(ctx, `SELECT available_meters::float8 FROM fabric_stock
 			WHERE tenant_id = $1 AND sku = $2`, in.TenantID, in.SKU).Scan(&availAfter)
 	})
+	if err == nil {
+		s.changed(ctx, changes.Change{Tenant: in.TenantID})
+	}
 	return round2(availAfter), err
 }
 

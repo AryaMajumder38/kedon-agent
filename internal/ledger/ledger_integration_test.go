@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -674,7 +675,7 @@ func TestDDQ6_NonSuperuserAppRoleEnforcesStrictRLSIsolation(t *testing.T) {
 
 	appURL := os.Getenv("DATABASE_APP_URL")
 	if appURL == "" {
-		appURL = "postgres://sutr_app:sutr_app@127.0.0.1:5433/sutr?sslmode=disable"
+		appURL = appRoleURL(os.Getenv("DATABASE_URL"))
 	}
 	appStore, err := ledger.Open(ctx, appURL)
 	if err != nil {
@@ -792,4 +793,19 @@ func TestDDQLow_PaidPaymentAmountImmutable(t *testing.T) {
 	if sess.Status != "CANCELLED" {
 		t.Fatalf("expected running order session to become CANCELLED, got %s", sess.Status)
 	}
+}
+
+// appRoleURL points the NOBYPASSRLS sutr_app role at the same server and
+// database as DATABASE_URL (falling back to the docker-compose default).
+func appRoleURL(dbURL string) string {
+	const fallback = "postgres://sutr_app:sutr_app@127.0.0.1:5433/sutr?sslmode=disable"
+	if dbURL == "" {
+		return fallback
+	}
+	u, err := url.Parse(dbURL)
+	if err != nil || u.Host == "" {
+		return fallback
+	}
+	u.User = url.UserPassword("sutr_app", "sutr_app")
+	return u.String()
 }

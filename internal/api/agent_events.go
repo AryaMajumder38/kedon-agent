@@ -512,6 +512,9 @@ func (s *Server) getAgentSessionEvents(w http.ResponseWriter, r *http.Request) {
 
 // streamAgentSessionEvents streams live AgentEvents snapshots over Server-Sent Events (SSE).
 func (s *Server) streamAgentSessionEvents(w http.ResponseWriter, r *http.Request) {
+	if s.live != nil && s.streamSessionShared(w, r) {
+		return
+	}
 	tenant, wfID := r.PathValue("tenant"), r.PathValue("id")
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{}) // disable server WriteTimeout for long-lived SSE stream
@@ -565,6 +568,9 @@ func (s *Server) streamAgentSessionEvents(w http.ResponseWriter, r *http.Request
 
 // streamFleetSessions streams the tenant's live agent session tree + open HITL queue over SSE.
 func (s *Server) streamFleetSessions(w http.ResponseWriter, r *http.Request) {
+	if s.live != nil && s.streamFleetShared(w, r) {
+		return
+	}
 	tenant := r.PathValue("tenant")
 	rc := http.NewResponseController(w)
 	_ = rc.SetWriteDeadline(time.Time{})

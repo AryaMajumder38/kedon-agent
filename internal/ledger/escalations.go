@@ -63,6 +63,9 @@ func (s *Store) OpenEscalation(ctx context.Context, n NewEscalation, ownerMsg Me
 		ownerMsg.DedupeKey = "esc-msg:" + n.DedupeKey
 		return enqueueMessage(ctx, tx, ownerMsg)
 	})
+	if err == nil {
+		s.changed(ctx, sessionChange(n.TenantID, n.WorkflowID))
+	}
 	return id, err
 }
 
@@ -87,14 +90,21 @@ var ErrAlreadyResolved = errors.New("escalation already resolved")
 
 // ResolveEscalation records the owner's tap. Exactly one answer wins.
 func (s *Store) ResolveEscalation(ctx context.Context, tenantID, id, decision, note string) error {
-	tag, err := s.Pool.Exec(ctx, `UPDATE escalations SET status = 'RESOLVED', decision = $3, note = $4, resolved_at = now()
-		WHERE tenant_id = $1 AND id = $2 AND status = 'OPEN'`, tenantID, id, decision, note)
+	// RETURNING workflow_id names the session view to refresh without
+	// changing the signature (the activity caller has no workflow id).
+	var workflowID string
+	err := s.Pool.QueryRow(ctx, `UPDATE escalations SET status = 'RESOLVED', decision = $3, note = $4, resolved_at = now()
+		WHERE tenant_id = $1 AND id = $2 AND status = 'OPEN'
+		RETURNING workflow_id`, tenantID, id, decision, note).Scan(&workflowID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrAlreadyResolved
+	}
 	if err != nil {
 		return err
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrAlreadyResolved
-	}
+	c := sessionChange(tenantID, workflowID)
+	c.AllSessions = len(c.Sessions) == 0
+	s.changed(ctx, c)
 	return nil
 }
 

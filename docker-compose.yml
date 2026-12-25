@@ -39,15 +39,30 @@ services:
     environment:
       DATABASE_URL: postgres://sutr:sutr@postgres:5432/sutr?sslmode=disable
       TEMPORAL_ADDRESS: temporal:7233
-      HTTP_ADDR: ":8080"
+      HTTP_ADDR: ":8080" # all interfaces inside the container; published on host loopback only
+      SUTR_CONTAINER: "1"
+      # Empty values fall back to per-provider defaults in internal/config
+      # (ANTHROPIC_API_KEY -> claude-haiku-5-5 on the native Messages API).
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       SUTR_LLM_API_KEY: ${SUTR_LLM_API_KEY:-}
-      SUTR_LLM_BASE_URL: ${SUTR_LLM_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
-      SUTR_LLM_MODEL: ${SUTR_LLM_MODEL:-gemini-2.5-flash}
+      SUTR_LLM_BASE_URL: ${SUTR_LLM_BASE_URL:-}
+      SUTR_LLM_MODEL: ${SUTR_LLM_MODEL:-}
+      SUTR_LLM_PROVIDER: ${SUTR_LLM_PROVIDER:-}
+      SUTR_LLM_EFFORT: ${SUTR_LLM_EFFORT:-}
       SUTR_ENCRYPTION_KEY: ${SUTR_ENCRYPTION_KEY:-}
       SUTR_API_KEY: ${SUTR_API_KEY:-}
       SUTR_AUTH_TOKENS: ${SUTR_AUTH_TOKENS:-}
       SUTR_REQUIRE_AUTH: ${SUTR_REQUIRE_AUTH:-false}
       SUTR_WEBHOOK_SECRET: ${SUTR_WEBHOOK_SECRET:-}
+      # Optional Sider (profile "sider", see docs/SIDER.md): export
+      # SUTR_SIDER_ADDR=sider:4000 and SIDER_AUTH_TOKEN. Empty address = no
+      # Sider and unchanged behaviour. Rate limits need Sider; 0/empty = off;
+      # the /inbox limit counts only verified (HMAC or Bearer) callers, and
+      # none when unsigned webhooks are allowed without a secret.
+      SUTR_SIDER_ADDR: ${SUTR_SIDER_ADDR:-}
+      SUTR_SIDER_TOKEN: ${SIDER_AUTH_TOKEN:-}
+      SUTR_RATE_LLM_PER_MIN: ${SUTR_RATE_LLM_PER_MIN:-}
+      SUTR_RATE_INBOX_PER_MIN: ${SUTR_RATE_INBOX_PER_MIN:-}
     ports:
       - "127.0.0.1:8080:8080"
     restart: unless-stopped
@@ -65,13 +80,22 @@ services:
       DATABASE_URL: postgres://sutr:sutr@postgres:5432/sutr?sslmode=disable
       TEMPORAL_ADDRESS: temporal:7233
       SUTR_CHAOS_CRASH_AFTER_TRANSFER: ${SUTR_CHAOS_CRASH_AFTER_TRANSFER:-false}
+      # Empty values fall back to per-provider defaults in internal/config
+      # (ANTHROPIC_API_KEY -> claude-haiku-5-5 on the native Messages API).
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       SUTR_LLM_API_KEY: ${SUTR_LLM_API_KEY:-}
-      SUTR_LLM_BASE_URL: ${SUTR_LLM_BASE_URL:-https://generativelanguage.googleapis.com/v1beta/openai}
-      SUTR_LLM_MODEL: ${SUTR_LLM_MODEL:-gemini-2.5-flash}
+      SUTR_LLM_BASE_URL: ${SUTR_LLM_BASE_URL:-}
+      SUTR_LLM_MODEL: ${SUTR_LLM_MODEL:-}
+      SUTR_LLM_PROVIDER: ${SUTR_LLM_PROVIDER:-}
+      SUTR_LLM_EFFORT: ${SUTR_LLM_EFFORT:-}
       SUTR_ENCRYPTION_KEY: ${SUTR_ENCRYPTION_KEY:-}
       SUTR_BOOTSTRAP_SCHEDULES: ${SUTR_BOOTSTRAP_SCHEDULES:-true}
+      SUTR_DEMO_SCHEDULES: ${SUTR_DEMO_SCHEDULES:-}
       TEMPORAL_LLM_TASK_QUEUE: ${TEMPORAL_LLM_TASK_QUEUE:-sutr-llm}
       LLM_ACTIVITIES_PER_SECOND: ${LLM_ACTIVITIES_PER_SECOND:-10}
+      # Optional Sider: the worker publishes post-commit change hints.
+      SUTR_SIDER_ADDR: ${SUTR_SIDER_ADDR:-}
+      SUTR_SIDER_TOKEN: ${SIDER_AUTH_TOKEN:-}
     restart: unless-stopped
 
   # Next.js 15 live editorial UI: http://127.0.0.1:3000
@@ -101,6 +125,48 @@ services:
       - worker
     restart: on-failure
 
+  # Optional Sider v2.2: change hints + rate counters (docs/SIDER.md). Opt-in:
+  #   export SIDER_AUTH_TOKEN="$(openssl rand -hex 32)" SUTR_SIDER_ADDR=sider:4000
+  #   docker compose --profile full --profile sider up --build -d
+  # It always checks the token. Host binaries using it through 127.0.0.1:4000
+  # still need SUTR_SIDER_TOKEN="$SIDER_AUTH_TOKEN" (the loopback exemption is
+  # for a local sider started without a token); without it every command
+  # fails auth and the stack runs on polling.
+  # api and worker have no depends_on on it: they start, and keep working on
+  # Postgres polling, whether or not Sider is up.
+  # --sync never: Sider only holds change hints and 1-minute rate counters.
+  # Nothing in it must survive a power loss (Postgres is the source of
+  # truth), and a process crash loses nothing even with `never`.
+  sider:
+    build: https://github.com/AgnibhaRay/sider.git#v2.2.0
+    image: sutr-sider:2.2.0
+    profiles: ["sider"]
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        if [ -z "$${SIDER_AUTH_TOKEN}" ]; then
+          echo "sider: refusing to start without SIDER_AUTH_TOKEN (it listens on every container interface)" >&2
+          exit 1
+        fi
+        exec /usr/local/bin/sider --port :4000 --http-port 127.0.0.1:4001 --data-dir /data/tables --wal-file /data/sider.wal --sync never
+    environment:
+      SIDER_AUTH_TOKEN: ${SIDER_AUTH_TOKEN:-}
+    ports:
+      - "127.0.0.1:4000:4000" # RESP on host loopback only; HTTP 4001 stays inside the container
+    volumes:
+      - siderdata:/data
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:4001/ready"]
+      interval: 10s
+      timeout: 3s
+      start_period: 30s
+      retries: 3
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
 volumes:
   pgdata:
   temporaldata:
+  siderdata:

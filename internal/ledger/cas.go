@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/AryaMajumder38/sutr-os/internal/changes"
 	"github.com/AryaMajumder38/sutr-os/internal/domain"
 )
 
@@ -182,6 +183,9 @@ func (s *Store) ReassignLotCAS(ctx context.Context, tenantID, lotCode string, ex
 		updated.Version = cur.Version + 1
 		return nil
 	})
+	if err == nil {
+		s.changed(ctx, changes.Change{Tenant: tenantID})
+	}
 	return updated, err
 }
 
@@ -363,6 +367,9 @@ func (s *Store) SplitLotCAS(ctx context.Context, tenantID, lotCode string, expec
 		}
 		return nil
 	})
+	if err == nil {
+		s.changed(ctx, changes.Change{Tenant: tenantID})
+	}
 	return out, err
 }
 
@@ -380,6 +387,7 @@ func (s *Store) PublishContextCAS(ctx context.Context, in UpsertContextInput, ex
 		taint = "TRUSTED"
 	}
 	if expectedVersion < 0 {
+		// PublishContext publishes its own change hint.
 		if err := s.PublishContext(ctx, in); err != nil {
 			return 0, err
 		}
@@ -429,6 +437,9 @@ func (s *Store) PublishContextCAS(ctx context.Context, in UpsertContextInput, ex
 		newVer = curVer + 1
 		return err
 	})
+	if err == nil {
+		s.changed(ctx, changes.Change{Tenant: in.TenantID})
+	}
 	return newVer, err
 }
 
@@ -465,7 +476,7 @@ func (s *Store) ResolveRecipientPhone(ctx context.Context, tenantID, recipientNa
 
 // SendWhatsAppOutbox queues an idempotent WhatsApp message to a verified tenant contact.
 func (s *Store) SendWhatsAppOutbox(ctx context.Context, tenantID, orderID, agentName, recipientName, phone, body, dedupeKey string) error {
-	return s.InTx(ctx, func(tx pgx.Tx) error {
+	err := s.InTx(ctx, func(tx pgx.Tx) error {
 		if err := enqueueMessage(ctx, tx, Message{
 			TenantID: tenantID, OrderID: orderID, Name: recipientName, Phone: phone,
 			Body: body, DedupeKey: "wa:" + dedupeKey,
@@ -478,4 +489,9 @@ func (s *Store) SendWhatsAppOutbox(ctx context.Context, tenantID, orderID, agent
 			DedupeKey: "wa-ev:" + dedupeKey,
 		})
 	})
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: tenantID})
+	return nil
 }

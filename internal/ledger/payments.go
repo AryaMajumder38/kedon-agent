@@ -6,6 +6,8 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/AryaMajumder38/sutr-os/internal/changes"
 )
 
 // Payment states.
@@ -65,8 +67,11 @@ func (s *Store) ReservePayment(ctx context.Context, in PaymentIntent) (Payment, 
 		in.TenantID, in.OrderID, in.LotID, in.KarigarID, in.Stage, in.ChallanNo, in.AmountPaise, status, in.IdempotencyKey).
 		Scan(&p.ID, &p.Status, &p.AmountPaise, &p.ChallanNo, &p.IdempotencyKey, &p.BankRef)
 	if err == nil {
+		s.changed(ctx, changes.Change{Tenant: in.TenantID})
 		return p, ReserveCreated, nil
 	}
+	// The RESUMED/DUPLICATE outcomes below wrote nothing (ON CONFLICT DO
+	// NOTHING), so they publish no hint.
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return p, "", err
 	}
@@ -87,18 +92,23 @@ func (s *Store) ReservePayment(ctx context.Context, in PaymentIntent) (Payment, 
 
 // SetPaymentStatus records the owner's approval or rejection.
 func (s *Store) SetPaymentStatus(ctx context.Context, tenantID, paymentID, status string, e Event) error {
-	return s.InTx(ctx, func(tx pgx.Tx) error {
+	err := s.InTx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE payments SET status = $3, updated_at = now()
 			WHERE tenant_id = $1 AND id = $2 AND status <> 'PAID'`, tenantID, paymentID, status); err != nil {
 			return err
 		}
 		return recordEvent(ctx, tx, e)
 	})
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: tenantID})
+	return nil
 }
 
 // MarkPaid closes the loop after the bank confirms. Idempotent.
 func (s *Store) MarkPaid(ctx context.Context, tenantID, paymentID, bankRef string, e Event, msg Message) error {
-	return s.InTx(ctx, func(tx pgx.Tx) error {
+	err := s.InTx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE payments SET status = 'PAID', bank_ref = $3, updated_at = now()
 			WHERE tenant_id = $1 AND id = $2`, tenantID, paymentID, bankRef); err != nil {
 			return err
@@ -108,6 +118,11 @@ func (s *Store) MarkPaid(ctx context.Context, tenantID, paymentID, bankRef strin
 		}
 		return enqueueMessage(ctx, tx, msg)
 	})
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: tenantID})
+	return nil
 }
 
 // KarigarContact returns name and phone for messages.

@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"github.com/AryaMajumder38/sutr-os/internal/changes"
 )
 
 // ContextEntry is one fact on the factory's Shared Context Blackboard. Any
@@ -60,7 +62,11 @@ func (s *Store) PublishContext(ctx context.Context, in UpsertContextInput) error
 		    version      = shared_context.version + 1,
 		    updated_at   = now()`,
 		in.TenantID, in.Scope, in.Key, in.AuthorAgent, sev, in.Summary, raw, taint)
-	return err
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: in.TenantID})
+	return nil
 }
 
 // ReadSharedContext returns shared context matching optional scopes (or all
@@ -124,7 +130,11 @@ func (s *Store) PostAgentMessage(ctx context.Context, m NewAgentMessage) error {
 		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (tenant_id, dedupe_key) DO NOTHING`,
 		m.TenantID, m.ThreadID, m.FromAgent, m.ToAgent, m.Topic, m.Body, raw, m.DedupeKey)
-	return err
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: m.TenantID})
+	return nil
 }
 
 // ListAgentMessages lists recent inter-agent messages (optionally filtered by thread).

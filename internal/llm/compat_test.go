@@ -83,5 +83,16 @@ func TestOpenAICompatible_ProviderPayloadsAndJSONExtraction(t *testing.T) {
 		if _, hasMax := got["max_tokens"]; !hasMax {
 			t.Fatalf("expected max_tokens for Claude, got %+v", got)
 		}
+		if _, hasTemp := got["temperature"]; hasTemp {
+			t.Fatalf("must not send temperature for Claude (current models 400 on it), got %+v", got)
+		}
+	})
+
+	t.Run("non-Claude chat models keep temperature 0", func(t *testing.T) {
+		payload := map[string]any{}
+		ApplyChatCompletionParams(payload, "https://api.openai.com/v1", "gpt-4o-mini", 512, true)
+		if payload["temperature"] != 0 {
+			t.Fatalf("expected temperature 0 for gpt-4o-mini, got %+v", payload)
+		}
 	})
 }

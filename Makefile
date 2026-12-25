@@ -3,11 +3,13 @@
 up:
 	docker compose up -d
 
+# Name every profile: compose down only stops services of active profiles,
+# so an opt-in sider container (and its volume) would otherwise survive.
 down:
-	docker compose --profile demo down
+	docker compose --profile demo --profile full --profile sider down
 
 reset:
-	docker compose --profile demo down -v
+	docker compose --profile demo --profile full --profile sider down -v
 	docker compose up -d
 
 docker-full:

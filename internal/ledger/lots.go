@@ -7,6 +7,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/AryaMajumder38/sutr-os/internal/changes"
 	"github.com/AryaMajumder38/sutr-os/internal/domain"
 )
 
@@ -56,6 +57,9 @@ func (s *Store) UpsertLots(ctx context.Context, tenantID, orderID string, stage 
 		}
 		return recordEvent(ctx, tx, e)
 	})
+	if err == nil {
+		s.changed(ctx, changes.Change{Tenant: tenantID})
+	}
 	return out, err
 }
 
@@ -110,7 +114,40 @@ func (s *Store) RecordMovements(ctx context.Context, ms []Movement, e *Event, ms
 		}
 		return nil
 	})
+	if err == nil {
+		// One hint per tenant written (in practice every caller passes one tenant).
+		for _, t := range movementTenants(ms, e, msg) {
+			s.changed(ctx, changes.Change{Tenant: t})
+		}
+	}
 	return inserted, err
+}
+
+// movementTenants lists the distinct tenants a RecordMovements call writes for.
+func movementTenants(ms []Movement, e *Event, msg *Message) []string {
+	var out []string
+	add := func(t string) {
+		t = changes.TenantKey(t)
+		if t == "" {
+			return
+		}
+		for _, x := range out {
+			if x == t {
+				return
+			}
+		}
+		out = append(out, t)
+	}
+	for _, m := range ms {
+		add(m.TenantID)
+	}
+	if e != nil {
+		add(e.TenantID)
+	}
+	if msg != nil {
+		add(msg.TenantID)
+	}
+	return out
 }
 
 // LotBalance sums the append-only ledger for one lot.
@@ -126,7 +163,7 @@ func (s *Store) LotBalance(ctx context.Context, tenantID, lotID string) (issued,
 
 // MarkLotLate bumps the chase counter and records the reminder sent.
 func (s *Store) MarkLotLate(ctx context.Context, tenantID, lotID string, chaseNo int, e Event, msg Message) error {
-	return s.InTx(ctx, func(tx pgx.Tx) error {
+	err := s.InTx(ctx, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `UPDATE lots SET status = 'LATE', chase_count = GREATEST(chase_count, $3),
 			updated_at = now() WHERE tenant_id = $1 AND id = $2`, tenantID, lotID, chaseNo); err != nil {
 			return err
@@ -136,12 +173,17 @@ func (s *Store) MarkLotLate(ctx context.Context, tenantID, lotID string, chaseNo
 		}
 		return enqueueMessage(ctx, tx, msg)
 	})
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: tenantID})
+	return nil
 }
 
 // CloseLot finalises a lot, updates the karigar's track record and records any leak.
 func (s *Store) CloseLot(ctx context.Context, tenantID, lotID, karigarID, status string, piecesOut int,
 	rejectedLot bool, e Event, findings []Finding) error {
-	return s.InTx(ctx, func(tx pgx.Tx) error {
+	err := s.InTx(ctx, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx, `UPDATE lots SET status = $3, pieces_out = $4, updated_at = now()
 			WHERE tenant_id = $1 AND id = $2 AND status IN ('ISSUED','LATE')`, tenantID, lotID, status, piecesOut)
 		if err != nil {
@@ -164,6 +206,11 @@ func (s *Store) CloseLot(ctx context.Context, tenantID, lotID, karigarID, status
 		}
 		return recordEvent(ctx, tx, e)
 	})
+	if err != nil {
+		return err
+	}
+	s.changed(ctx, changes.Change{Tenant: tenantID})
+	return nil
 }
 
 // LotRef is what the inbox needs to route a message to the right Work-order agent.
@@ -210,6 +257,11 @@ func (s *Store) CancelOpenLots(ctx context.Context, tenantID, orderID, reason st
 			tenantID, orderID, "Order cancelled: "+reason)
 		return err
 	})
+	if err == nil {
+		// The cancelled agent sessions are matched by pattern and not returned,
+		// so every session view of the tenant may have changed.
+		s.changed(ctx, changes.Change{Tenant: tenantID, AllSessions: true})
+	}
 	return closed, err
 }
 
